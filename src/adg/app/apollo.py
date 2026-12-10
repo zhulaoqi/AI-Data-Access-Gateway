@@ -8,11 +8,16 @@ environment is left as-is.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import sys
+import time
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 APP_ID = "sql-gw"
 NAMESPACE = "application"
@@ -48,7 +53,7 @@ def load_apollo() -> None:
         return
     meta = METAS[selected]
     try:
-        configurations = _configurations(meta)
+        configurations = _configurations(meta, selected)
     except (URLError, TimeoutError, OSError, ValueError) as error:
         raise RuntimeError(f"无法从 Apollo 读取 {APP_ID}/{NAMESPACE}（{selected}）") from error
     for key, value in configurations.items():
@@ -78,8 +83,8 @@ def _selection() -> str | None:
     return raw
 
 
-def _configurations(meta: str) -> dict[str, str]:
-    services = _get_json(_meta_url(meta) + "/services/config")
+def _configurations(meta: str, selected: str) -> dict[str, str]:
+    services = _get_json(_meta_url(meta) + "/services/config", "")
     if not isinstance(services, list) or not services:
         raise ValueError("config service list is empty")
     homepage = ""
@@ -89,8 +94,10 @@ def _configurations(meta: str) -> dict[str, str]:
             break
     if not homepage:
         raise ValueError("config service homepage missing")
+    secret = _access_key(selected)
     payload = _get_json(
-        homepage.rstrip("/") + f"/configs/{APP_ID}/{CLUSTER}/{NAMESPACE}"
+        homepage.rstrip("/") + f"/configs/{APP_ID}/{CLUSTER}/{NAMESPACE}",
+        secret,
     )
     configurations = payload.get("configurations") if isinstance(payload, dict) else None
     if not isinstance(configurations, dict):
@@ -104,7 +111,31 @@ def _meta_url(meta: str) -> str:
     return "http://" + meta.rstrip("/")
 
 
-def _get_json(url: str) -> object:
-    with urlopen(url, timeout=_TIMEOUT_SECONDS) as response:
+def _access_key(selected: str) -> str:
+    if selected != "pro":
+        return ""
+    return os.environ.get("APOLLO_ACCESS_KEY_SECRET", "").strip()
+
+
+def _get_json(url: str, secret: str) -> object:
+    if secret and "/configs/" in urlsplit(url).path:
+        request = Request(url, headers=_sign_headers(url, secret))
+        opener = urlopen(request, timeout=_TIMEOUT_SECONDS)
+    else:
+        opener = urlopen(url, timeout=_TIMEOUT_SECONDS)
+    with opener as response:
         body = response.read().decode("utf-8")
     return json.loads(body)
+
+
+def _sign_headers(url: str, secret: str) -> dict[str, str]:
+    """Apollo 访问密钥：Timestamp + HMAC-SHA1(timestamp + 换行 + path?query)。"""
+
+    timestamp = str(int(time.time() * 1000))
+    parts = urlsplit(url)
+    path = parts.path or "/"
+    if parts.query:
+        path = f"{path}?{parts.query}"
+    digest = hmac.new(secret.encode("utf-8"), f"{timestamp}\n{path}".encode("utf-8"), hashlib.sha1).digest()
+    signature = base64.b64encode(digest).decode("ascii")
+    return {"Authorization": f"Apollo {APP_ID}:{signature}", "Timestamp": timestamp}

@@ -81,6 +81,30 @@ def test_dev_profile_fills_missing_env_and_keeps_existing(
     apollo.load_apollo()
 
 
+def test_pro_signs_the_config_request_and_not_the_meta_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ADG_APOLLO_ENV", "pro")
+    monkeypatch.setenv("APOLLO_ACCESS_KEY_SECRET", "secret")
+    seen: list[object] = []
+
+    def fake_open(target: object, timeout: int) -> _Response:
+        seen.append(target)
+        url = target.full_url if hasattr(target, "full_url") else str(target)
+        if url.endswith("/services/config"):
+            return _Response([{"homepageUrl": "http://config.internal:8080/"}])
+        return _Response({"configurations": {}})
+
+    monkeypatch.setattr(apollo, "urlopen", fake_open)
+    apollo.reset_for_tests()
+    apollo.load_apollo()
+    assert isinstance(seen[0], str)
+    signed = seen[1]
+    assert signed.full_url == "http://config.internal:8080/configs/sql-gw/default/application"
+    assert signed.headers["Timestamp"]
+    assert signed.headers["Authorization"].startswith("Apollo sql-gw:")
+
+
 def test_unreachable_apollo_fails_without_leaking_the_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
