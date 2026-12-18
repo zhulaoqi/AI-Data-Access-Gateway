@@ -1,3 +1,6 @@
+import re
+from datetime import date, datetime, time
+from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
@@ -30,6 +33,113 @@ from adg_ext.caller import stamp as stamp_caller
 from adg_ext.catalog_notes import NoteIndex, prefer, table_address
 from adg_ext.config import ext_enabled
 from adg_ext.models import ExtUserAttribute
+
+_INTEGER_TYPES = frozenset(
+    {
+        "tinyint",
+        "smallint",
+        "mediumint",
+        "int",
+        "integer",
+        "bigint",
+        "largeint",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "bool",
+        "boolean",
+        "year",
+    }
+)
+_DECIMAL_TYPES = frozenset(
+    {
+        "decimal",
+        "numeric",
+        "dec",
+        "float",
+        "double",
+        "real",
+        "float32",
+        "float64",
+        "decimal32",
+        "decimal64",
+        "decimal128",
+        "decimal256",
+    }
+)
+_TEMPORAL_TYPES = frozenset(
+    {"date", "date32", "datetime", "datetime64", "timestamp", "time"}
+)
+_INTEGER_TEXT = re.compile(r"[+-]?\d+")
+_DECIMAL_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_TEMPORAL_TEXT = re.compile(
+    r"(?:\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
+    r"|\d{2}:\d{2}:\d{2}(?:\.\d+)?)"
+)
+
+
+def _base_type(data_type: str) -> str:
+    text = data_type.strip().lower()
+    cut = len(text)
+    for separator in ("(", " "):
+        index = text.find(separator)
+        if index >= 0:
+            cut = min(cut, index)
+    return text[:cut]
+
+
+def _fits_integer(value: object) -> bool:
+    if value is None or isinstance(value, bool):
+        return True
+    if isinstance(value, int):
+        return True
+    return isinstance(value, str) and _INTEGER_TEXT.fullmatch(value.strip()) is not None
+
+
+def _fits_decimal(value: object) -> bool:
+    if value is None or isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float, Decimal)):
+        return True
+    return isinstance(value, str) and _DECIMAL_TEXT.fullmatch(value.strip()) is not None
+
+
+def _fits_temporal(value: object) -> bool:
+    if value is None or isinstance(value, (datetime, date, time)):
+        return True
+    return isinstance(value, str) and _TEMPORAL_TEXT.fullmatch(value.strip()) is not None
+
+
+def _column_values(rows: Any, column_name: str) -> list[object]:
+    values: list[object] = []
+    for row in rows:
+        if column_name in row:
+            values.append(row[column_name])
+    return values
+
+
+def _values_fit_catalog_type(data_type: str, values: list[object]) -> bool:
+    """A scanned type may label this result only when every value still belongs to it.
+
+    Connectors often return ``unknown`` for expressions. Filling that from a physical
+    column of the same name is right for ``SELECT verify_status`` and wrong for a CASE
+    that reuses the name but returns text. Numeric and temporal guesses are checked
+    against the values already in hand. Other scanned types are left as they are.
+    """
+
+    base = _base_type(data_type)
+    if base in _INTEGER_TYPES:
+        return all(_fits_integer(value) for value in values)
+    if base in _DECIMAL_TYPES:
+        return all(_fits_decimal(value) for value in values)
+    if base in _TEMPORAL_TYPES:
+        return all(_fits_temporal(value) for value in values)
+    return True
 
 
 def _resources_for_tags(cached: dict[str, Any], tag_names: list[str]) -> list[dict[str, Any]]:
@@ -880,7 +990,11 @@ class GatewayRuntimeService:
         result: QueryResult,
         resources: list[Resource],
     ) -> QueryResult:
-        """Fill connector-unknown column types from scanned field metadata when available."""
+        """Fill connector-unknown column types from scanned field metadata when the values fit.
+
+        A same-named physical column is only a guess. If this result already holds text where
+        that column is numeric or temporal, keep ``unknown`` so the value is returned as text.
+        """
 
         if not result.columns:
             return result
@@ -899,7 +1013,11 @@ class GatewayRuntimeService:
             column_name = str(column.get("name", ""))
             data_type = str(column.get("data_type", "unknown"))
             if data_type == "unknown":
-                data_type = data_type_by_name.get(column_name.lower(), data_type)
+                scanned = data_type_by_name.get(column_name.lower())
+                if scanned and _values_fit_catalog_type(
+                    scanned, _column_values(result.rows, column_name)
+                ):
+                    data_type = scanned
             enriched_columns.append({"name": column_name, "data_type": data_type})
 
         return QueryResult(columns=enriched_columns, rows=result.rows)

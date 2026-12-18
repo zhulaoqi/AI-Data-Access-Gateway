@@ -23,6 +23,7 @@ class FakeConnector:
     connector_type = "fake"
     last_sql: str | None = None
     override_columns: list[dict[str, str]] | None = None
+    override_rows: list[dict[str, object]] | None = None
 
     def test_connection(self, config: dict[str, object]) -> None:
         return None
@@ -35,9 +36,10 @@ class FakeConnector:
         if type(self).override_columns is not None:
             override_columns = type(self).override_columns
             assert override_columns is not None
+            rows = type(self).override_rows
             return QueryResult(
                 columns=override_columns,
-                rows=[{"ID": 1, "EMAIL": "alice@example.com"}],
+                rows=rows if rows is not None else [{"ID": 1, "EMAIL": "alice@example.com"}],
             )
         if "email" in sql.lower():
             return QueryResult(
@@ -1562,3 +1564,76 @@ def test_execute_query_enriches_unknown_column_types_from_scanned_metadata(
         {"name": "ID", "data_type": "integer"},
         {"name": "EMAIL", "data_type": "varchar"},
     ]
+
+
+def test_execute_query_keeps_text_when_a_reused_name_no_longer_matches_its_type(
+    db_session: Session,
+) -> None:
+    add_datasource(db_session)
+    resource = add_resource(db_session, resource_id="res_customers")
+    allow_resource_read(db_session, resource.id)
+    db_session.add(
+        ResourceField(
+            datasource_id="ds_1",
+            resource_id=resource.id,
+            name="verify_status",
+            data_type="tinyint",
+            nullable=True,
+            ordinal_position=3,
+            status="active",
+            metadata_json="{}",
+        )
+    )
+    db_session.flush()
+    FakeConnector.override_columns = [
+        {"name": "verify_status", "data_type": "unknown"},
+        {"name": "id", "data_type": "unknown"},
+    ]
+    FakeConnector.override_rows = [
+        {"verify_status": "审批通过", "id": 1},
+        {"verify_status": "草稿", "id": None},
+    ]
+
+    try:
+        response = runtime(db_session).execute_query(
+            identity=identity(),
+            api_key_id="key_1",
+            datasource_id="ds_1",
+            resource_ids=[resource.id],
+            query="select verify_status, id from public.customers",
+            limit=2,
+        )
+    finally:
+        FakeConnector.override_columns = None
+        FakeConnector.override_rows = None
+
+    assert response["status"] == "success"
+    assert response["columns"] == [
+        {"name": "verify_status", "data_type": "unknown"},
+        {"name": "id", "data_type": "integer"},
+    ]
+
+
+def test_execute_query_still_uses_the_scanned_type_for_numeric_text(
+    db_session: Session,
+) -> None:
+    add_datasource(db_session)
+    resource = add_resource(db_session, resource_id="res_customers")
+    allow_resource_read(db_session, resource.id)
+    FakeConnector.override_columns = [{"name": "id", "data_type": "unknown"}]
+    FakeConnector.override_rows = [{"id": "1"}, {"id": None}]
+
+    try:
+        response = runtime(db_session).execute_query(
+            identity=identity(),
+            api_key_id="key_1",
+            datasource_id="ds_1",
+            resource_ids=[resource.id],
+            query="select id from public.customers",
+            limit=2,
+        )
+    finally:
+        FakeConnector.override_columns = None
+        FakeConnector.override_rows = None
+
+    assert response["columns"] == [{"name": "id", "data_type": "integer"}]
