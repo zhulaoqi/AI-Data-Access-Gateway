@@ -1637,3 +1637,83 @@ def test_execute_query_still_uses_the_scanned_type_for_numeric_text(
         FakeConnector.override_rows = None
 
     assert response["columns"] == [{"name": "id", "data_type": "integer"}]
+
+
+def test_execute_query_keeps_a_driver_integer_and_its_precision(
+    db_session: Session,
+) -> None:
+    add_datasource(db_session)
+    resource = add_resource(db_session, resource_id="res_customers")
+    allow_resource_read(db_session, resource.id)
+    db_session.add(
+        ResourceField(
+            datasource_id="ds_1",
+            resource_id=resource.id,
+            name="expect_payment_days",
+            data_type="varchar",
+            nullable=True,
+            ordinal_position=3,
+            status="active",
+            metadata_json="{}",
+        )
+    )
+    db_session.flush()
+    FakeConnector.override_columns = [
+        {
+            "name": "expect_payment_days",
+            "data_type": "int",
+            "precision": 11,
+            "unsigned": False,
+        }
+    ]
+    FakeConnector.override_rows = [{"expect_payment_days": "30"}, {"expect_payment_days": 45}]
+
+    try:
+        response = runtime(db_session).execute_query(
+            identity=identity(),
+            api_key_id="key_1",
+            datasource_id="ds_1",
+            resource_ids=[resource.id],
+            query="select cast(expect_payment_days as int) as expect_payment_days"
+            " from public.customers",
+            limit=2,
+        )
+    finally:
+        FakeConnector.override_columns = None
+        FakeConnector.override_rows = None
+
+    assert response["columns"] == [
+        {
+            "name": "expect_payment_days",
+            "data_type": "int",
+            "precision": 11,
+            "unsigned": False,
+        }
+    ]
+
+
+def test_execute_query_drops_a_driver_integer_when_the_values_are_text(
+    db_session: Session,
+) -> None:
+    add_datasource(db_session)
+    resource = add_resource(db_session, resource_id="res_customers")
+    allow_resource_read(db_session, resource.id)
+    FakeConnector.override_columns = [
+        {"name": "verify_status", "data_type": "tinyint", "unsigned": True, "scale": 0}
+    ]
+    FakeConnector.override_rows = [{"verify_status": "审批通过"}]
+
+    try:
+        response = runtime(db_session).execute_query(
+            identity=identity(),
+            api_key_id="key_1",
+            datasource_id="ds_1",
+            resource_ids=[resource.id],
+            query="select verify_status from public.customers",
+            limit=1,
+        )
+    finally:
+        FakeConnector.override_columns = None
+        FakeConnector.override_rows = None
+
+    assert response["columns"] == [{"name": "verify_status", "data_type": "unknown"}]

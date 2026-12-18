@@ -16,6 +16,7 @@ from adg.connectors.errors import ConnectorDependencyError, ConnectorOperationEr
 from adg.connectors.postgres.adapter import PostgresConnector
 from adg.connectors.query_limits import RUNTIME_SOCKET_TIMEOUT_SECONDS
 from adg.connectors.relational import pinned_scan_databases
+from adg.connectors.result_types import describe_columns
 from adg.connectors.runtime_engine_cache import get_engine
 
 _SCHEMA_SQL = text(
@@ -122,10 +123,8 @@ class ScopedPostgresConnector(PostgresConnector):
                 connection.execute(text("SELECT set_config('search_path', '', true)"))
                 result = connection.execute(text(sql))
                 if result.returns_rows:
+                    columns = describe_columns(result, self.connector_type)
                     rows = [dict(row) for row in result.mappings().fetchmany(limit)]
-                    columns = [
-                        {"name": str(name), "data_type": "unknown"} for name in result.keys()
-                    ]
                 else:
                     columns = [{"name": "affected_rows", "data_type": "integer"}]
                     rows = [{"affected_rows": result.rowcount}]

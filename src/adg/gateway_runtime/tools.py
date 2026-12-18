@@ -990,10 +990,12 @@ class GatewayRuntimeService:
         result: QueryResult,
         resources: list[Resource],
     ) -> QueryResult:
-        """Fill connector-unknown column types from scanned field metadata when the values fit.
+        """Use a driver-reported type when the values fit; otherwise guess from scanned fields.
 
-        A same-named physical column is only a guess. If this result already holds text where
-        that column is numeric or temporal, keep ``unknown`` so the value is returned as text.
+        A same-named physical column is only a guess. Numeric and temporal types, whether
+        they came from the driver or the catalog, are kept only when every value still
+        belongs to that type. Precision and unsigned flags travel with a driver type that
+        was kept.
         """
 
         if not result.columns:
@@ -1011,14 +1013,23 @@ class GatewayRuntimeService:
         enriched_columns: list[dict[str, Any]] = []
         for column in result.columns:
             column_name = str(column.get("name", ""))
-            data_type = str(column.get("data_type", "unknown"))
+            reported = str(column.get("data_type", "unknown"))
+            values = _column_values(result.rows, column_name)
+            data_type = reported
+            keep_driver_metadata = reported != "unknown"
+            if reported != "unknown" and not _values_fit_catalog_type(reported, values):
+                data_type = "unknown"
+                keep_driver_metadata = False
             if data_type == "unknown":
                 scanned = data_type_by_name.get(column_name.lower())
-                if scanned and _values_fit_catalog_type(
-                    scanned, _column_values(result.rows, column_name)
-                ):
+                if scanned and _values_fit_catalog_type(scanned, values):
                     data_type = scanned
-            enriched_columns.append({"name": column_name, "data_type": data_type})
+            spec: dict[str, Any] = {"name": column_name, "data_type": data_type}
+            if keep_driver_metadata:
+                for key in ("precision", "scale", "unsigned"):
+                    if key in column:
+                        spec[key] = column[key]
+            enriched_columns.append(spec)
 
         return QueryResult(columns=enriched_columns, rows=result.rows)
 

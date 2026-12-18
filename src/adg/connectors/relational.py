@@ -12,6 +12,7 @@ from adg.connectors import runtime_engine_cache
 from adg.connectors.base import MetadataColumn, MetadataSnapshot, QueryResult
 from adg.connectors.errors import ConnectorDependencyError, ConnectorOperationError
 from adg.connectors.query_limits import RUNTIME_SOCKET_TIMEOUT_SECONDS
+from adg.connectors.result_types import describe_columns
 
 _METADATA_IPS = {
     ipaddress.ip_address("169.254.169.254"),
@@ -240,10 +241,8 @@ class RelationalConnector:
             with engine.begin() as connection:
                 result = connection.execute(text(sql))
                 if result.returns_rows:
+                    columns = describe_columns(result, self.connector_type)
                     rows = [dict(row) for row in result.mappings().fetchmany(limit)]
-                    columns = [
-                        {"name": str(name), "data_type": "unknown"} for name in result.keys()
-                    ]
                 else:
                     columns = [{"name": "affected_rows", "data_type": "integer"}]
                     rows = [{"affected_rows": result.rowcount}]
