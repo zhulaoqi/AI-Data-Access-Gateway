@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from adg.app.settings import get_settings
 from adg.control_plane.models.datasource import Datasource
 from adg.control_plane.models.directory import User
 from adg.control_plane.models.resource import Resource
@@ -26,6 +27,8 @@ from adg_ext.sync import PREFIX
 
 _CHANNEL = re.compile(r"[a-z][a-z0-9_.-]{0,31}")
 MAX_REQUEST_ID = 200  # the audit ``requestId`` filter accepts the same length
+# JDBC 入口不传 limit。未传时按 100 万，且不超过 ADG_RUNTIME_QUERY_MAX_LIMIT。
+_JDBC_MAX_LIMIT = 1_000_000
 
 
 class DelegatedError(Exception):
@@ -105,7 +108,7 @@ def run_delegated(session: Session, entry_key_id: str, body: dict[str, Any]) -> 
         datasource_id=datasource_id,
         resource_ids=[r.id for r in resources],
         query=sql,
-        limit=int(body.get("limit") or 1000),
+        limit=_delegated_limit(body),
         event_type="query_execution",
         request_id=request_id,
         audit_extra={
@@ -120,3 +123,10 @@ def run_delegated(session: Session, entry_key_id: str, body: dict[str, Any]) -> 
         raise DelegatedError(403, "grant_has_no_scope")
     session.commit()
     return result
+
+
+def _delegated_limit(body: dict[str, Any]) -> int:
+    raw = body.get("limit")
+    if raw:
+        return int(raw)
+    return min(_JDBC_MAX_LIMIT, get_settings().runtime_query_max_limit)
