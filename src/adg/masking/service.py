@@ -60,6 +60,9 @@ class MaskingService:
             for policy in policies
             for output_name in self._policy_output_names(policy, projections)
         ]
+        if not policy_targets:
+            # 没有命中脱敏策略时不复制整表。100 万行时这份拷贝会再占一份结果内存。
+            return result, []
         masked_columns: list[dict[str, str]] = []
         rows: list[dict[str, object]] = []
         reversible_fields = sorted(
