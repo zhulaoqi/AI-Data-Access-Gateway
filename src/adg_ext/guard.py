@@ -1,9 +1,10 @@
 """Dialect-aware SQL guard wrapper (PA-3).
 
 Parses with the datasource's dialect, applies the extra rejections the upstream guard lacks
-(``PIVOT``, table functions, ``SETTINGS``/``FORMAT``, ``INTO OUTFILE``, hints, variables, system
-databases, ``SHOW``/``SET``/``USE``/``EXPLAIN``/``DESCRIBE``, and the optional time-range
-requirement), then defers to the upstream ``SqlGuard`` for the rest. The SQL handed on is always
+(``PIVOT``, external table functions, ``SETTINGS``/``FORMAT``, ``INTO OUTFILE``,
+hints, variables, system databases, ``SHOW``/``SET``/``USE``/``EXPLAIN``/``DESCRIBE``,
+and the optional time-range requirement), then defers to the upstream ``SqlGuard``
+for the rest. The SQL handed on is always
 regenerated from the parsed tree, never the caller's text.
 """
 
@@ -40,12 +41,34 @@ SYSTEM_DATABASES = {
 }
 
 _TABLE_FUNCTION_NODES: tuple[type[exp.Expression], ...] = (
-    exp.Lateral,
-    exp.Unnest,
     exp.Explode,
     exp.JSONTable,
     exp.ReadCSV,
     exp.TableFromRows,
+)
+# ``unnest`` only expands a value that is already in the query. These names read outside the
+# authorized tables, so they stay rejected even when they appear as an argument of ``unnest``.
+_EXTERNAL_TABLE_FUNCTIONS = frozenset(
+    {
+        "cluster",
+        "clusterallreplicas",
+        "elasticsearch",
+        "file",
+        "files",
+        "generaterandom",
+        "hdfs",
+        "hive",
+        "hudi",
+        "iceberg",
+        "input",
+        "jdbc",
+        "mysql",
+        "numbers",
+        "postgresql",
+        "remote",
+        "s3",
+        "url",
+    }
 )
 _COMMAND_REASONS: dict[type[exp.Expression], str] = {
     exp.Show: "show_not_allowed",
@@ -131,6 +154,13 @@ def _structural_reasons(statement: exp.Expression, dialect: str | None) -> list[
             add("limit_by_not_allowed")
         elif isinstance(node, (exp.Parameter, exp.SessionParameter, exp.Placeholder)):
             add("variable_not_allowed")
+        elif isinstance(node, exp.Lateral):
+            # ``LATERAL unnest(...)`` is the same expansion as a comma join with ``unnest``.
+            if not isinstance(node.this, exp.Unnest):
+                add("table_function_not_allowed")
+        elif isinstance(node, exp.Unnest):
+            if _unnest_reads_outside(node):
+                add("table_function_not_allowed")
         elif isinstance(node, _TABLE_FUNCTION_NODES):
             add("table_function_not_allowed")
         elif isinstance(node, (exp.IndexTableHint, exp.Partition)):
@@ -158,6 +188,8 @@ def _structural_reasons(statement: exp.Expression, dialect: str | None) -> list[
                 add("table_function_not_allowed")
         elif isinstance(node, exp.Copy):
             add("copy_not_allowed")
+        elif isinstance(node, exp.Anonymous) and node.name.lower() in _EXTERNAL_TABLE_FUNCTIONS:
+            add("table_function_not_allowed")
         elif isinstance(node, exp.Anonymous) and _dangerous_function(node.name):
             add(f"function_not_allowed:{node.name.lower()}")
         elif isinstance(node, exp.Join) and (node.args.get("kind") or "").upper() == "ARRAY":
@@ -188,6 +220,21 @@ _DANGEROUS_FUNCTIONS = frozenset(
 
 def _dangerous_function(name: str) -> bool:
     return name.lower() in _DANGEROUS_FUNCTIONS
+
+
+def _unnest_reads_outside(node: exp.Unnest) -> bool:
+    """True when ``unnest`` wraps a table function or another external table source."""
+
+    for child in node.walk():
+        if child is node:
+            continue
+        if isinstance(child, exp.Table) and not isinstance(child.this, exp.Identifier):
+            return True
+        if isinstance(child, exp.Anonymous) and child.name.lower() in _EXTERNAL_TABLE_FUNCTIONS:
+            return True
+        if isinstance(child, (*_TABLE_FUNCTION_NODES, exp.Lateral)):
+            return True
+    return False
 
 
 _FLIPPED = {"GT": "LT", "GTE": "LTE", "LT": "GT", "LTE": "GTE", "EQ": "EQ"}

@@ -203,6 +203,38 @@ def test_postgres_string_backtick_is_not_rewritten() -> None:
     assert "'a`b'" in (result.result.normalized_sql or "")
 
 
+@pytest.mark.parametrize("dialect", ["mysql", "starrocks"])
+def test_unnest_of_an_authorized_column_is_allowed(dialect: str) -> None:
+    v = verdict(
+        "select e.seg from info.finance_voucher fv, unnest(split(fv.voucher_id, ',')) as e(seg)",
+        dialect,
+    )
+    assert v.allowed, v.reasons
+    assert v.result.accessed_resources == ["info.finance_voucher"]
+    assert "voucher_id" in v.result.accessed_fields
+
+    lateral = verdict(
+        "select e.seg from info.finance_voucher fv "
+        "cross join lateral unnest(split(fv.voucher_id, ',')) as e(seg)",
+        dialect,
+    )
+    assert lateral.allowed, lateral.reasons
+
+
+@pytest.mark.parametrize("dialect", ["mysql", "starrocks", "clickhouse"])
+def test_unnest_cannot_wrap_an_external_table_function(dialect: str) -> None:
+    cases = (
+        "select id from t, unnest(files('s3://x'))",
+        "select id from unnest((select id from files('path'='s3://x')))",
+        "select files('s3://x') from t",
+        "select url('http://x') from t",
+    )
+    for sql in cases:
+        v = verdict(sql, dialect, reject_wildcards=False)
+        assert not v.allowed, sql
+        assert "table_function_not_allowed" in v.reasons, (sql, v.reasons)
+
+
 def test_postgres_rejects_file_access_and_system_schemas() -> None:
     cases = {
         "copy t to stdout": "statement_not_allowed",
