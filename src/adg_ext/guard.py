@@ -2,9 +2,10 @@
 
 Parses with the datasource's dialect, applies the extra rejections the upstream guard lacks
 (``PIVOT``, external table functions, ``SETTINGS``/``FORMAT``, ``INTO OUTFILE``,
-hints, variables, system databases, ``SHOW``/``SET``/``USE``/``EXPLAIN``/``DESCRIBE``,
+variables, system databases, ``SHOW``/``SET``/``USE``/``EXPLAIN``/``DESCRIBE``,
 and the optional time-range requirement), then defers to the upstream ``SqlGuard``
-for the rest. The SQL handed on is always
+for the rest. Optimizer hints (``/*+ ... */``) are stripped before validation so
+clients cannot change timeout or planner settings. The SQL handed on is always
 regenerated from the parsed tree, never the caller's text.
 """
 
@@ -356,7 +357,9 @@ def check(
         raw = guard.check(sql)
         return GuardVerdict(raw, None, list(raw.rejection_reasons) or ["multiple_statements"])
     statement = statements[0]
-    # Comments never reach the database (MySQL executes `/*! ... */`); only regenerated SQL does.
+    # Hints and comments never reach the database. MySQL would execute `/*! ... */`,
+    # and `/*+ SET_VAR(...) */` would otherwise override the gateway timeout.
+    _strip_optimizer_hints(statement)
     for node in statement.walk():
         node.comments = None
     upstream = guard.check(statement.sql(dialect=dialect))
@@ -382,6 +385,13 @@ def check(
         ):
             reasons.append("time_range_required")
     return GuardVerdict(upstream, statement, reasons)
+
+
+def _strip_optimizer_hints(statement: exp.Expression) -> None:
+    """Remove ``/*+ ... */`` hints from every SELECT, including subqueries and CTEs."""
+
+    for hint in list(statement.find_all(exp.Hint)):
+        hint.pop()
 
 
 def _statements(sql: str, dialect: str | None) -> list[exp.Expression]:

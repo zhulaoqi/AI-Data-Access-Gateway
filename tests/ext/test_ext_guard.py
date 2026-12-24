@@ -40,7 +40,6 @@ ENGINE_REJECTS = {
     "mysql": {
         "into_outfile": "select id from t into outfile '/tmp/x'",
         "into_dumpfile": "select id from t into dumpfile '/tmp/x'",
-        "hint": "select /*+ MAX_EXECUTION_TIME(1) */ id from t",
         "index_hint": "select id from t use index (i)",
         "partition": "select id from t partition (p0)",
         "json_table": "select jt.a from json_table('[]', '$[*]' columns (a int path '$')) jt",
@@ -50,7 +49,6 @@ ENGINE_REJECTS = {
     "starrocks": {
         "files": "select id from files('path'='s3://x')",
         "pivot": "select id from t pivot (sum(a) for b in (1))",
-        "hint": "select /*+ SET_VAR(query_timeout=1) */ id from t",
         "statistics": "select id from _statistics_.t",
         "into": "select id from t into outfile 's3://x'",
     },
@@ -119,6 +117,38 @@ def test_deny_functions_from_the_role_spec() -> None:
     ops = Operations(deny_functions=frozenset({"count"}))
     v = verdict("select count(id) as c from t", "mysql", operations=ops)
     assert "function_not_allowed:count" in v.reasons
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sql"),
+    [
+        ("starrocks", "select /*+ SET_VAR(query_timeout=300) */ id from t"),
+        ("mysql", "select /*+ MAX_EXECUTION_TIME(1) */ id from t"),
+        ("starrocks", "select /*+ SET_VAR(query_timeout=300, exec_mem_limit=1) */ id from db.t"),
+        (
+            "starrocks",
+            "select /*+ BROADCAST(t) */ a.id from db.t a join db.u b on a.id = b.id",
+        ),
+        (
+            "starrocks",
+            "SELECT /*+ SET_VAR(query_timeout=300) */ COUNT(*) FROM "
+            "(/* datart:sourceId=abc */ SELECT id FROM info.t) V_T",
+        ),
+        (
+            "starrocks",
+            "select id from (select /*+ SET_VAR(query_timeout=1) */ id from t) x",
+        ),
+    ],
+)
+def test_optimizer_hints_are_stripped_before_execution(dialect: str, sql: str) -> None:
+    v = verdict(sql, dialect)
+    assert v.allowed, v.reasons
+    normalized = v.result.normalized_sql or ""
+    assert "/*+" not in normalized
+    assert "SET_VAR" not in normalized.upper()
+    assert "MAX_EXECUTION_TIME" not in normalized.upper()
+    assert "BROADCAST" not in normalized.upper()
+    assert "query_timeout" not in normalized.lower()
 
 
 def test_executed_sql_is_regenerated_so_trailing_text_cannot_ride_along() -> None:
