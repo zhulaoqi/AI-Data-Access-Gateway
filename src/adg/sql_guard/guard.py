@@ -260,7 +260,9 @@ class SqlGuard:
         )
         used_functions = self._used_functions(statement)
         rejection_reasons: list[str] = []
-        for select in selects:
+        # UNION / INTERSECT / EXCEPT 的结果列名取引擎规则：只看第一段。后面几段的解析名不会返回给客户端。
+        visible = selects[:1]
+        for select in visible:
             rejection_reasons.extend(self._projection_rejections(select))
         if self._strict_validation:
             # Deny functions that sleep, read files, take locks, or reveal the database account.
@@ -543,13 +545,33 @@ class SqlGuard:
         """Reject two outputs that collapse to the same result name. That hides a mask."""
 
         output_names = [
-            projection.alias_or_name.casefold()
+            name.casefold()
             for projection in statement.expressions
-            if projection.alias_or_name
+            if (name := self._visible_output_name(projection))
         ]
         if len(output_names) != len(set(output_names)):
             return ["duplicate_projection_output_name"]
         return []
+
+    def _visible_output_name(self, projection: exp.Expression) -> str | None:
+        """Name a client-visible result column.
+
+        An explicit alias, a plain column, or a literal keeps the name the engine returns.
+        Unaliased ``NULL`` and ``CAST(NULL AS ...)`` are not treated as a column named NULL:
+        sqlglot reports that parser name, while MySQL and StarRocks name the expression.
+        """
+
+        if isinstance(projection, exp.Alias):
+            return projection.alias or None
+        if isinstance(projection, exp.Column):
+            return projection.name or None
+        if self._is_unaliased_null(projection):
+            return None
+        return projection.alias_or_name or None
+
+    def _is_unaliased_null(self, projection: exp.Expression) -> bool:
+        node = projection.this if isinstance(projection, exp.Cast) else projection
+        return isinstance(node, exp.Null)
 
     def _is_wildcard_projection(self, projection: exp.Expression) -> bool:
         """Return whether one top-level projection expands an unknown result shape."""

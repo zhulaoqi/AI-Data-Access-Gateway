@@ -243,6 +243,28 @@ def test_cte_union_star_uses_first_branch_names() -> None:
     assert "select *" not in _bare(r.sql or "")
 
 
+def test_union_detail_sql_is_not_rejected_for_later_branch_duplicate_names() -> None:
+    verdict = guard.check(
+        "SELECT id AS 单据号, CAST(NULL AS INT) AS 预付首行, CAST(NULL AS STRING) AS 申请单号 "
+        "FROM shop.orders "
+        "UNION ALL "
+        "SELECT id, CAST(NULL AS INT), CAST(NULL AS STRING) FROM shop.orders "
+        "UNION ALL "
+        "SELECT id, CAST(NULL AS INT), id FROM shop.orders",
+        dialect="mysql",
+        default_limit=100,
+        max_limit=100,
+    )
+    r = rewrite(
+        verdict,
+        [ORDERS],
+        dialect="mysql",
+        user_params={"tenant_id": 7},
+    )
+    assert verdict.allowed, verdict.reasons
+    assert r.allowed, r.reasons
+
+
 def test_union_star_still_rejects_unnamed_first_branch_and_width_mismatch() -> None:
     unnamed = run(
         "SELECT * FROM ("

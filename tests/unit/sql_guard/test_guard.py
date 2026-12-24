@@ -409,6 +409,40 @@ def test_guard_rejects_case_insensitive_duplicate_projection_names() -> None:
     assert result.rejection_reasons == ["duplicate_projection_output_name"]
 
 
+def test_guard_allows_union_when_only_later_branches_repeat_parser_names() -> None:
+    result = SqlGuard().check(
+        "select id as ticket, cast(null as int) as prepaid "
+        "from public.orders "
+        "union all "
+        "select id, cast(null as int) from public.orders "
+        "union all "
+        "select id, id from public.orders"
+    )
+
+    assert result.allowed is True
+    assert result.rejection_reasons == []
+
+
+def test_guard_rejects_duplicate_names_on_the_union_first_branch() -> None:
+    result = SqlGuard().check(
+        "select id as ticket, amount as ticket from public.orders "
+        "union all "
+        "select id, amount from public.orders"
+    )
+
+    assert result.allowed is False
+    assert result.rejection_reasons == ["duplicate_projection_output_name"]
+
+
+def test_guard_allows_unaliased_null_casts_that_are_not_named_null() -> None:
+    result = SqlGuard().check(
+        "select cast(null as int), cast(null as varchar), null from public.orders"
+    )
+
+    assert result.allowed is True
+    assert result.rejection_reasons == []
+
+
 def test_guard_allows_boolean_predicates() -> None:
     result = SqlGuard().check(
         "select id, total from public.orders "
