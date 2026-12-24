@@ -172,6 +172,97 @@ def test_union_subquery_star_uses_matching_output_names() -> None:
     assert "select *" not in _bare(r.sql or "")
 
 
+def test_union_star_uses_first_branch_names_when_later_branches_have_no_alias() -> None:
+    r = run(
+        "SELECT * FROM ("
+        "SELECT id AS 单据号, CAST(NULL AS INT) AS 预付首行 FROM shop.orders "
+        "UNION ALL "
+        "SELECT id, CAST(NULL AS INT) FROM shop.orders"
+        ") AS DATART_VTABLE LIMIT 1000 OFFSET 0"
+    )
+    assert r.allowed, r.reasons
+    sql = _bare(r.sql or "")
+    assert "select *" not in sql
+    assert "单据号" in sql and "预付首行" in sql
+
+
+def test_union_star_keeps_first_branch_names_when_later_names_differ() -> None:
+    r = run(
+        "SELECT * FROM ("
+        "SELECT id AS ticket, amount FROM shop.orders "
+        "UNION ALL "
+        "SELECT amount, id FROM shop.orders"
+        ") t"
+    )
+    assert r.allowed, r.reasons
+    sql = _bare(r.sql or "")
+    assert "select *" not in sql
+    assert "ticket" in sql and "amount" in sql
+
+
+def test_parenthesized_union_star_uses_first_branch_names() -> None:
+    r = run(
+        "SELECT * FROM ((SELECT id FROM shop.orders) UNION ALL (SELECT amount FROM shop.orders)) t"
+    )
+    assert r.allowed, r.reasons
+    sql = _bare(r.sql or "")
+    assert "select *" not in sql
+    assert "id" in sql
+
+
+def test_three_way_union_star_and_qualified_star() -> None:
+    three = run(
+        "SELECT * FROM ("
+        "SELECT id AS ticket FROM shop.orders "
+        "UNION ALL SELECT amount FROM shop.orders "
+        "UNION ALL SELECT id FROM shop.orders"
+        ") t"
+    )
+    assert three.allowed, three.reasons
+    assert "ticket" in _bare(three.sql or "")
+    assert "select *" not in _bare(three.sql or "")
+
+    qualified = run(
+        "SELECT DATART_VTABLE.* FROM ("
+        "SELECT id AS ticket FROM shop.orders UNION ALL SELECT amount FROM shop.orders"
+        ") AS DATART_VTABLE"
+    )
+    assert qualified.allowed, qualified.reasons
+    assert "ticket" in _bare(qualified.sql or "")
+    assert "select *" not in _bare(qualified.sql or "")
+
+
+def test_cte_union_star_uses_first_branch_names() -> None:
+    r = run(
+        "WITH c AS ("
+        "SELECT id AS ticket FROM shop.orders UNION ALL SELECT amount FROM shop.orders"
+        ") SELECT * FROM c"
+    )
+    assert r.allowed, r.reasons
+    assert "ticket" in _bare(r.sql or "")
+    assert "select *" not in _bare(r.sql or "")
+
+
+def test_union_star_still_rejects_unnamed_first_branch_and_width_mismatch() -> None:
+    unnamed = run(
+        "SELECT * FROM ("
+        "SELECT CAST(NULL AS INT) FROM shop.orders "
+        "UNION ALL SELECT id FROM shop.orders"
+        ") t"
+    )
+    assert unnamed.reasons and unnamed.reasons[0].startswith("wildcard")
+
+    mismatch = run(
+        "SELECT * FROM ("
+        "SELECT id, amount FROM shop.orders UNION ALL SELECT id FROM shop.orders"
+        ") t"
+    )
+    assert mismatch.reasons and mismatch.reasons[0].startswith("wildcard")
+
+    single = run("SELECT * FROM (SELECT CAST(amount AS INT) FROM shop.orders) t")
+    assert single.reasons and single.reasons[0].startswith("wildcard")
+
+
 def test_count_star_is_not_a_wildcard_projection() -> None:
     r = run("SELECT count(*) AS n FROM shop.orders")
     assert r.allowed, r.reasons

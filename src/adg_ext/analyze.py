@@ -203,18 +203,50 @@ def _plain_ident(name: str) -> bool:
     return bool(name) and name.replace("_", "a").isalnum() and not name[0].isdigit()
 
 
+def _unwrap_query(expr: exp.Expression) -> exp.Expression:
+    """Drop parentheses around a UNION branch or derived query."""
+
+    current = expr
+    while isinstance(current, (exp.Subquery, exp.Paren)) and isinstance(
+        current.this, exp.Expression
+    ):
+        current = current.this
+    return current
+
+
+def _projection_count(expr: exp.Expression) -> int | None:
+    """How many columns a query returns. ``None`` when a remaining star hides the width."""
+
+    expr = _unwrap_query(expr)
+    if isinstance(expr, exp.SetOperation):
+        left = _projection_count(expr.this)
+        other = expr.expression
+        right = _projection_count(other) if isinstance(other, exp.Expression) else None
+        if left is None or right is None or left != right:
+            return None
+        return left
+    if not isinstance(expr, exp.Select):
+        return None
+    if any(_projection_star(projection) is not None for projection in expr.expressions):
+        return None
+    return len(expr.expressions) or None
+
+
 def _output_names(expr: exp.Expression) -> list[str] | None:
     """Result column names of a select or union, after inner stars have been expanded.
 
     Names must be unique plain identifiers. An expression without an alias has no stable name,
-    so a star over it is refused instead of guessed.
+    so a star over it is refused instead of guessed. UNION / INTERSECT / EXCEPT take names
+    from the first branch, matching MySQL and StarRocks; later branches only need the same width.
     """
 
+    expr = _unwrap_query(expr)
     if isinstance(expr, exp.SetOperation):
         left = _output_names(expr.this)
-        other = expr.expression
-        right = _output_names(other) if isinstance(other, exp.Expression) else None
-        if left is None or right is None or [n.lower() for n in left] != [n.lower() for n in right]:
+        if left is None:
+            return None
+        width = _projection_count(expr)
+        if width is None or width != len(left):
             return None
         return left
     if not isinstance(expr, exp.Select):
