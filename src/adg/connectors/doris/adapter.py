@@ -85,22 +85,19 @@ class DorisConnector(RelationalConnector):
             if not name or name.lower() == "default_catalog":
                 continue
             try:
-                connection.execute(text(f"SET CATALOG `{name.replace('`', '')}`"))
-                database_names = self._list_database_names(connection)
+                # information_schema 属于 default_catalog。SET CATALOG 后再查会得到 5203 / 1252。
+                database_names = self._list_catalog_database_names(connection, name)
                 scanned = []
                 for database_name in database_names:
                     if extra >= limit:
                         break
-                    scanned.append(self._scan_database(connection, database_name))
+                    scanned.append(
+                        self._scan_catalog_database(connection, name, database_name)
+                    )
                     extra += 1
                 catalogs.append({"name": name, "databases": scanned})
             except Exception:
                 continue
-            finally:
-                try:
-                    connection.execute(text("SET CATALOG `default_catalog`"))
-                except Exception:
-                    pass
         return catalogs
 
     def _list_database_names(self, connection: Any) -> list[str]:
@@ -122,6 +119,142 @@ class DorisConnector(RelationalConnector):
             )
         ).mappings().all()
         return [str(row["schema_name"]) for row in rows if str(row["schema_name"]).strip()]
+
+    def _list_catalog_database_names(self, connection: Any, catalog_name: str) -> list[str]:
+        """List databases in an external catalog without leaving default_catalog."""
+
+        rows = (
+            connection.execute(text(f"SHOW DATABASES FROM {self._quote_ident(catalog_name)}"))
+            .mappings()
+            .all()
+        )
+        names: list[str] = []
+        skipped = {
+            "information_schema",
+            "mysql",
+            "performance_schema",
+            "sys",
+            "_statistics_",
+        }
+        for row in rows:
+            name = str(next(iter(row.values()), "")).strip()
+            if name and name.lower() not in skipped:
+                names.append(name)
+        return names
+
+    def _scan_catalog_database(
+        self, connection: Any, catalog_name: str, database_name: str
+    ) -> dict[str, object]:
+        """Read tables and columns from an external catalog with SHOW / DESC."""
+
+        qualified = f"{self._quote_ident(catalog_name)}.{self._quote_ident(database_name)}"
+        try:
+            relations = (
+                connection.execute(text(f"SHOW FULL TABLES FROM {qualified}")).mappings().all()
+            )
+            full = True
+        except Exception:
+            relations = connection.execute(text(f"SHOW TABLES FROM {qualified}")).mappings().all()
+            full = False
+
+        comments = self._catalog_table_comments(connection, qualified)
+        tables: list[dict[str, object]] = []
+        views: list[dict[str, object]] = []
+        for relation in relations:
+            values = list(relation.values())
+            relation_name = str(values[0]).strip() if values else ""
+            if not relation_name:
+                continue
+            table_type = str(values[1]).upper() if full and len(values) > 1 else ""
+            columns = self._catalog_table_columns(
+                connection, catalog_name, database_name, relation_name
+            )
+            payload: dict[str, object] = {
+                "name": relation_name,
+                "kind": "view" if "VIEW" in table_type else "table",
+                "description": self._normalize_comment(comments.get(relation_name)),
+                "columns": columns,
+            }
+            if payload["kind"] == "view":
+                views.append(payload)
+            else:
+                tables.append(payload)
+        return {
+            "name": database_name,
+            "tables": tables,
+            "views": views,
+        }
+
+    def _catalog_table_columns(
+        self,
+        connection: Any,
+        catalog_name: str,
+        database_name: str,
+        table_name: str,
+    ) -> list[dict[str, object]]:
+        """Describe one external-catalog table. DESC accepts catalog.database.table."""
+
+        sql = (
+            "DESC "
+            f"{self._quote_ident(catalog_name)}."
+            f"{self._quote_ident(database_name)}."
+            f"{self._quote_ident(table_name)}"
+        )
+        rows = connection.execute(text(sql)).mappings().all()
+        columns: list[dict[str, object]] = []
+        for index, row in enumerate(rows, start=1):
+            field = self._row_value(row, "Field", "field") or self._first_value(row)
+            if not field:
+                continue
+            nullable = self._row_value(row, "Null", "null")
+            columns.append(
+                {
+                    "name": field,
+                    "data_type": self._row_value(row, "Type", "type"),
+                    "nullable": nullable.upper() in {"YES", "TRUE"},
+                    "ordinal_position": index,
+                    "description": self._normalize_comment(
+                        self._row_value(row, "Comment", "comment")
+                    ),
+                }
+            )
+        return columns
+
+    def _catalog_table_comments(
+        self, connection: Any, qualified_database: str
+    ) -> dict[str, str]:
+        """Read table comments when the external catalog supports TABLE STATUS."""
+
+        try:
+            rows = (
+                connection.execute(text(f"SHOW TABLE STATUS FROM {qualified_database}"))
+                .mappings()
+                .all()
+            )
+        except Exception:
+            return {}
+        comments: dict[str, str] = {}
+        for row in rows:
+            name = self._row_value(row, "Name", "name") or self._first_value(row)
+            if name:
+                comments[name] = self._row_value(row, "Comment", "comment")
+        return comments
+
+    def _quote_ident(self, identifier: str) -> str:
+        return "`" + identifier.replace("`", "``") + "`"
+
+    def _row_value(self, row: dict[str, object], *keys: str) -> str:
+        lowered = {str(key).lower(): value for key, value in row.items()}
+        for key in keys:
+            if key.lower() in lowered and lowered[key.lower()] is not None:
+                return str(lowered[key.lower()]).strip()
+        return ""
+
+    def _first_value(self, row: dict[str, object]) -> str:
+        if not row:
+            return ""
+        first = next(iter(row.values()), "")
+        return str(first).strip() if first is not None else ""
 
     def _scan_database(self, connection: Any, database_name: str) -> dict[str, object]:
         """Read Doris table and column metadata for one database."""
