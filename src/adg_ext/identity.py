@@ -60,6 +60,27 @@ def normalize_sql_path(path: str) -> str:
     return ".".join(parts)
 
 
+def path_visible_in_session(path: str, database: str | None) -> bool:
+    """Whether a granted table stays in scope for the JDBC session database.
+
+    Default-catalog tables are ``database.table`` and stay limited to the selected
+    schema. External catalog tables are ``catalog.database.table`` and remain
+    queryable by three-part name while the session sits on a default-catalog
+    database such as ``info``. Selecting ``catalog.database`` keeps only that
+    external database. An empty session keeps the whole grant.
+    """
+
+    selected = (database or "").strip().lower()
+    if not selected:
+        return True
+    stored = normalize_sql_path(path).lower()
+    if not stored:
+        return False
+    if stored.startswith(selected + "."):
+        return True
+    return "." not in selected and stored.count(".") >= 2
+
+
 def sql_matches_resource(
     sql_path: str, resource_path: str, catalog_prefixes: set[str] | None = None
 ) -> bool:

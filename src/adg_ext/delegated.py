@@ -22,6 +22,7 @@ from adg_ext import context as ctxmod
 from adg_ext import enforce, pipeline
 from adg_ext.analyze import qualify_session_database
 from adg_ext.guard import dialect_for
+from adg_ext.identity import path_visible_in_session
 from adg_ext.models import ExtSyncObject
 from adg_ext.sync import PREFIX
 
@@ -80,13 +81,12 @@ def run_delegated(session: Session, entry_key_id: str, body: dict[str, Any]) -> 
         raise DelegatedError(403, "grant_has_no_scope")
 
     raw_database = str(body.get("database") or "").strip()
-    database = raw_database.lower()
     resources = [
         r
         for r in session.execute(
             select(Resource).where(Resource.id.in_(list(ctx.scopes)), Resource.status == "active")
         ).scalars()
-        if not database or r.path.lower().startswith(database + ".")
+        if path_visible_in_session(r.path, raw_database)
     ]
     datasource_ids = sorted({r.datasource_id for r in resources})
     if not datasource_ids:
