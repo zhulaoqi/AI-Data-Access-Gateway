@@ -176,13 +176,22 @@ def _physical_tables(statement: exp.Expression) -> list[exp.Table]:
     return found
 
 
+def _lookup_db(table: exp.Table) -> str | None:
+    catalog = table.args.get("catalog")
+    catalog_name = catalog.name if catalog is not None and hasattr(catalog, "name") else None
+    db = table.db or None
+    if catalog_name and catalog_name.lower() != "default_catalog":
+        return f"{catalog_name}.{db}" if db else catalog_name
+    return db
+
+
 def inject(statement: exp.Expression, lookup: Lookup, *, dialect: str | None) -> exp.Expression:
     """Wrap every filtered physical table in ``statement``; returns a new tree."""
 
     tree = statement.copy()
     targets: list[tuple[exp.Table, Binding]] = []
     for table in _physical_tables(tree):
-        binding = lookup(table.db or None, table.name)
+        binding = lookup(_lookup_db(table), table.name)
         if binding is not None:
             targets.append((table, binding))
     if not targets:
@@ -250,7 +259,7 @@ def verify(sql: str, lookup: Lookup, *, dialect: str | None) -> None:
     except sqlglot.errors.SqlglotError as error:
         raise ExtRejection("row_filter_verification_failed") from error
     for table in _physical_tables(cast(exp.Expression, tree)):
-        binding = lookup(table.db or None, table.name)
+        binding = lookup(_lookup_db(table), table.name)
         if binding is None:
             continue
         node: exp.Expression = table

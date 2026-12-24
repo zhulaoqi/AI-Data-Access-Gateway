@@ -48,6 +48,30 @@ class CatalogGone(Exception):
     """The datasource row disappeared while a scan was writing."""
 
 
+def _flatten_snapshot_databases(
+    snapshot: Mapping[str, Sequence[Mapping[str, object]]],
+) -> list[Mapping[str, object]]:
+    """Keep default-catalog databases as-is and expose external catalogs as ``catalog.db``."""
+
+    databases: list[Mapping[str, object]] = [
+        payload for payload in (snapshot.get("databases") or []) if isinstance(payload, Mapping)
+    ]
+    for catalog in snapshot.get("catalogs") or []:
+        if not isinstance(catalog, Mapping):
+            continue
+        catalog_name = str(catalog.get("name") or "").strip()
+        if not catalog_name or catalog_name.lower() == "default_catalog":
+            continue
+        for database in catalog.get("databases") or []:
+            if not isinstance(database, Mapping):
+                continue
+            db_name = str(database.get("name") or "")
+            databases.append(
+                {**database, "name": f"{catalog_name}.{db_name}", "catalog": catalog_name}
+            )
+    return databases
+
+
 def persist_snapshot(
     session_factory: sessionmaker[Session],
     datasource_id: str,
@@ -60,7 +84,7 @@ def persist_snapshot(
     the previous catalog in place for the databases that did not finish.
     """
 
-    databases = list(snapshot.get("databases") or [])
+    databases = _flatten_snapshot_databases(snapshot)
     seen_resources: set[str] = set()
     seen_fields: set[str] = set()
     totals = {"resources": 0, "fields": 0}
@@ -151,7 +175,7 @@ class MetadataScanService:
         resource_count = 0
         field_count = 0
         scanned_at = datetime.now(UTC)
-        for database_payload in snapshot.get("databases", []):
+        for database_payload in _flatten_snapshot_databases(snapshot):
             if not isinstance(database_payload, Mapping):
                 continue
             applied = self.apply_database(
@@ -176,7 +200,10 @@ class MetadataScanService:
         """Insert or update one database. Unchanged columns are not written."""
 
         database_name = str(database_payload["name"])
+        catalog_name = str(database_payload.get("catalog") or "").strip()
         existing = self._load_resources(datasource.id, database_name)
+        if catalog_name:
+            existing.update(self._load_resources(datasource.id, catalog_name))
         fields = self._load_fields(datasource.id, [row.id for row in existing.values()])
         new_resources: list[dict[str, object]] = []
         new_fields: list[dict[str, object]] = []
@@ -299,11 +326,21 @@ class MetadataScanService:
                     update(ResourceField).where(ResourceField.id == row.id).values(**changes)
                 )
 
+        parent_id = None
+        if catalog_name:
+            parent_id = upsert_resource(
+                kind="catalog",
+                name=catalog_name,
+                path=catalog_name,
+                parent_id=None,
+                description=None,
+            )
+            resource_count += 1
         upsert_resource(
             kind="database",
-            name=database_name,
+            name=database_name.split(".")[-1] if catalog_name else database_name,
             path=database_name,
-            parent_id=None,
+            parent_id=parent_id,
             description=_description(database_payload),
         )
         resource_count += 1

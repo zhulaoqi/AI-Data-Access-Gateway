@@ -441,7 +441,12 @@ class SqlGuard:
                 source = scope.sources.get(table.alias_or_name)
                 if not isinstance(source, exp.Table):
                     continue
-                resources.add(".".join(part for part in (table.db, table.name) if part))
+                catalog = table.catalog
+                if catalog and str(catalog).lower() == "default_catalog":
+                    catalog = None
+                resources.add(
+                    ".".join(part for part in (catalog, table.db, table.name) if part)
+                )
         return sorted(resources)
 
     def _accessed_fields(self, statement: exp.Expression) -> list[str]:

@@ -36,7 +36,7 @@ _RELATIONS_SQL = text(
     SELECT table_name, table_type
     FROM information_schema.tables
     WHERE table_schema = :schema
-      AND table_type IN ('BASE TABLE', 'VIEW')
+      AND table_type IN ('BASE TABLE', 'VIEW', 'FOREIGN')
     ORDER BY table_name
     """
 )

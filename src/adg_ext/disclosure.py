@@ -319,22 +319,23 @@ def parse_external(
     return clean, None
 
 
-def _bindings(columns: list[Any]) -> list[tuple[str, str, str]]:
-    out: list[tuple[str, str, str]] = []
+def _bindings(columns: list[Any]) -> list[tuple[str, str, str, str]]:
+    out: list[tuple[str, str, str, str]] = []
     for item in columns:
         if not isinstance(item, dict):
             continue
+        catalog = str(item.get("catalog") or "")
         database = str(item.get("database") or "")
         table = str(item.get("table") or "")
         column = str(item.get("column") or "")
         if database and table and column:
-            out.append((database, table, column))
+            out.append((catalog, database, table, column))
     return out
 
 
-def _column_for(view: TableView, columns: list[tuple[str, str, str]]) -> str | None:
-    for database, table, column in columns:
-        if view.matches(database, table):
+def _column_for(view: TableView, columns: list[tuple[str, str, str, str]]) -> str | None:
+    for catalog, database, table, column in columns:
+        if view.matches(database, table, catalog or None):
             return column
     return None
 

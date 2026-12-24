@@ -27,13 +27,23 @@ def _params(spec: dict[str, Any]) -> tuple[ParamSpec, ...]:
     )
 
 
+def _match_args(path: str) -> tuple[str | None, str, str | None]:
+    from adg_ext.identity import normalize_sql_path
+
+    parts = normalize_sql_path(path).split(".")
+    if len(parts) >= 3:
+        return parts[-2], parts[-1], parts[0]
+    if len(parts) == 2:
+        return parts[0], parts[1], None
+    return None, parts[-1] if parts else path, None
+
+
 def _missing_tables(views: list[TableView], resources: list[str]) -> list[str]:
     """Paths in the statement that do not match exactly one table in the profile."""
 
     missing: list[str] = []
     for path in resources:
-        db, _, name = path.rpartition(".")
-        matched = [view for view in views if view.matches(db or None, name)]
+        matched = [view for view in views if view.matches(*_match_args(path))]
         if len(matched) != 1:
             missing.append(path)
     return missing
@@ -49,8 +59,7 @@ def _tables_in_statement(views: list[TableView], resources: list[str]) -> list[T
     chosen: list[TableView] = []
     seen: set[int] = set()
     for path in resources:
-        db, _, name = path.rpartition(".")
-        matched = [view for view in views if view.matches(db or None, name)]
+        matched = [view for view in views if view.matches(*_match_args(path))]
         if len(matched) != 1:
             return None
         marker = id(matched[0])
@@ -88,7 +97,11 @@ def dry_run(body: dict[str, Any]) -> dict[str, Any]:
     for f in spec.get("row_filter") or []:
         if datasource and f.get("datasource") != datasource:
             continue
-        key = f"{f['database']}.{f['table']}".lower()
+        from adg_ext.identity import resource_path, stored_catalog
+
+        key = resource_path(
+            stored_catalog(f.get("catalog")), str(f["database"]), str(f["table"])
+        ).lower()
         filters.setdefault(key, []).append(FilterDef(str(f["where"]), params))
 
     views: list[TableView] = []
@@ -96,10 +109,14 @@ def dry_run(body: dict[str, Any]) -> dict[str, Any]:
         if datasource and t.get("datasource") != datasource:
             continue
         cols = t.get("columns") or {}
-        key = f"{t['database']}.{t['name']}"
+        from adg_ext.identity import resource_path, stored_catalog
+
+        catalog = stored_catalog(t.get("catalog"))
+        key = resource_path(catalog, str(t["database"]), str(t["name"]))
         views.append(
             TableView(
                 path=key,
+                catalog=catalog,
                 restricted=True,
                 columns=(
                     frozenset(c.lower() for c in known_columns[key])

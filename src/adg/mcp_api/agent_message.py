@@ -81,7 +81,7 @@ _TEXT = {
     "into_outfile_not_allowed": "不能把结果写到文件。",
     "locking_read_not_allowed": "不能使用锁读。",
     "system_database_not_allowed": "不能查询系统库。",
-    "catalog_not_allowed": "不能写 catalog.库.表，请改成 库.表。",
+    "catalog_not_allowed": "不能查询这个 catalog。",
     "variable_not_allowed": "不能读取或设置数据库变量。",
     "table_function_not_allowed": "不能使用 files、url、s3 这类表函数。unnest 可以。",
     "email_invalid": "需要完整的企业邮箱。",

@@ -49,6 +49,8 @@ class FakeConnection:
     ) -> FakeResult:
         sql = str(statement)
         self.statements.append((sql, parameters))
+        if sql.strip().upper() == "SHOW CATALOGS":
+            return FakeResult([{"Catalog": "default_catalog"}])
         if "information_schema.SCHEMATA" in sql:
             return FakeResult(
                 [
@@ -193,7 +195,11 @@ def test_doris_scan_metadata_uses_raw_information_schema(monkeypatch: MonkeyPatc
             }
         ]
     }
-    assert all(parameters == {"schema": "warehouse"} for _, parameters in connection.statements)
+    assert all(
+        parameters == {"schema": "warehouse"}
+        for sql, parameters in connection.statements
+        if "information_schema" in sql
+    )
 
 
 def test_doris_scan_metadata_uses_the_pinned_database_list(monkeypatch: MonkeyPatch) -> None:

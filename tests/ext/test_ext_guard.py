@@ -32,7 +32,6 @@ COMMON_REJECTS = {
     "system_db": "select table_name from information_schema.tables",
     "system_db_upper": "select table_name from INFORMATION_SCHEMA.TABLES",
     "mysql_db": "select user from mysql.user",
-    "cross_catalog": "select id from other_cat.db1.t",
     "lock": "select id from t for update",
 }
 
@@ -84,6 +83,12 @@ def test_common_rejections(dialect: str, name: str) -> None:
 def test_engine_specific_rejections(dialect: str, name: str) -> None:
     v = verdict(ENGINE_REJECTS[dialect][name], dialect)
     assert not v.allowed, (name, v.reasons)
+
+
+def test_three_part_catalog_names_pass_the_guard() -> None:
+    v = verdict("select id from hive_cat.sales.orders", "starrocks")
+    assert v.allowed, v.reasons
+    assert v.result.accessed_resources == ["hive_cat.sales.orders"]
 
 
 @pytest.mark.parametrize("dialect", ["mysql", "starrocks", "clickhouse"])

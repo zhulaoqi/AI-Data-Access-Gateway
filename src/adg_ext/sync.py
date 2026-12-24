@@ -124,6 +124,19 @@ def fit_snapshot(snapshot: Any, datasource: str) -> dict[str, Any]:
                 out[key] = kept
         return out
 
+    catalogs: list[dict[str, Any]] = []
+    for catalog in snapshot.get("catalogs") or []:
+        catalog_name = str(catalog.get("name") or "")
+        fitted_dbs: list[dict[str, Any]] = []
+        for database in catalog.get("databases") or []:
+            db_name = str(database["name"])
+            parent_path = f"{catalog_name}.{db_name}"
+            if not fits(db_name, parent_path):
+                dropped.append(parent_path[:80])
+                continue
+            fitted_dbs.append(relations(database, parent_path))
+        catalogs.append({**catalog, "name": catalog_name, "databases": fitted_dbs})
+
     databases: list[dict[str, Any]] = []
     for database in snapshot.get("databases") or []:
         db_name = str(database["name"])
@@ -151,7 +164,10 @@ def fit_snapshot(snapshot: Any, datasource: str) -> dict[str, Any]:
                 reason="exceeds_control_plane_column_width",
             )
         )
-    return {**snapshot, "databases": databases}
+    fitted = {**snapshot, "databases": databases}
+    if catalogs:
+        fitted["catalogs"] = catalogs
+    return fitted
 
 
 def connector_target(spec: dict[str, Any]) -> tuple[str, dict[str, object]]:
@@ -551,11 +567,22 @@ class SyncService:
                 Resource.status == "active",
             )
         ).scalars()
+        catalog_names = {
+            row.name.lower()
+            for row in self._s.execute(
+                select(Resource).where(
+                    Resource.datasource_id == datasource_id,
+                    Resource.kind == "catalog",
+                    Resource.status == "active",
+                )
+            ).scalars()
+        }
         hits: dict[str, dict[str, Resource]] = {}
         for resource in rows:
             parts = resource.path.split(".")
             keys = {resource.path}
-            if len(parts) >= 2:
+            external = len(parts) >= 3 and parts[0].lower() in catalog_names
+            if len(parts) >= 2 and not external:
                 keys.add(f"{parts[-2]}.{parts[-1]}")
             for key in keys:
                 hits.setdefault(key, {})[resource.id] = resource
@@ -580,6 +607,16 @@ class SyncService:
     def _resource_for(self, datasource_name: str, database: str, table: str) -> Resource:
         datasource_id = self._external_id("datasource_account", datasource_name, "datasource")
         key = f"{database}.{table}"
+        catalog_names = {
+            row.name.lower()
+            for row in self._s.execute(
+                select(Resource).where(
+                    Resource.datasource_id == datasource_id,
+                    Resource.kind == "catalog",
+                    Resource.status == "active",
+                )
+            ).scalars()
+        }
         matches = [
             r
             for r in self._s.execute(
@@ -589,7 +626,13 @@ class SyncService:
                     Resource.status == "active",
                 )
             ).scalars()
-            if r.path == key or r.path.endswith(f".{key}")
+            if r.path == key
+            or (
+                r.path.endswith(f".{key}")
+                and not (
+                    r.path.count(".") >= 2 and r.path.split(".")[0].lower() in catalog_names
+                )
+            )
         ]
         if len(matches) != 1:
             raise ExtSyncError(409, f"table {key} not found in {datasource_name}")
@@ -622,7 +665,13 @@ class SyncService:
             if index is None:
                 index = self._resource_index(datasource_name)
                 indexes[datasource_name] = index
-            key = f"{table['database']}.{table['table']}"
+            from adg_ext.identity import resource_path, stored_catalog
+
+            key = resource_path(
+                stored_catalog(table.get("catalog")),
+                str(table["database"]),
+                str(table["table"]),
+            )
             resource = index.get(key)
             if resource is None:
                 raise ExtSyncError(409, f"table {key} not found in {datasource_name}")
@@ -711,7 +760,13 @@ class SyncService:
         ]
         self._s.execute(delete(ExtRowFilterPolicy).where(ExtRowFilterPolicy.role_id == role_id))
         for f in spec.get("filters") or []:
-            resource = self._resource_for(str(f["datasource"]), str(f["database"]), str(f["table"]))
+            from adg_ext.identity import stored_catalog
+
+            catalog = stored_catalog(f.get("catalog"))
+            database = str(f["database"])
+            if catalog:
+                database = f"{catalog}.{database}"
+            resource = self._resource_for(str(f["datasource"]), database, str(f["table"]))
             datasource = self._s.get(Datasource, resource.datasource_id)
             dialect = dialect_for(datasource.type if datasource else "")
             try:

@@ -169,8 +169,9 @@ def _structural_reasons(statement: exp.Expression, dialect: str | None) -> list[
         elif isinstance(node, exp.Table):
             if not isinstance(node.this, exp.Identifier):
                 add("table_function_not_allowed")
-            if node.args.get("catalog"):
-                add("catalog_not_allowed")
+            catalog = node.args.get("catalog")
+            if catalog is not None and is_system_database(catalog.name):
+                add("system_database_not_allowed")
             db = node.args.get("db")
             if db is not None and is_system_database(db.name):
                 add("system_database_not_allowed")

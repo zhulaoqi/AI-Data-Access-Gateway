@@ -33,6 +33,16 @@ PREFIX = "{sqlgw}:hot:"
 _VERSION_PREFIX = "{sqlgw}:hotver:"
 _SEQUENCE_PREFIX = "{sqlgw}:hotseq:"
 _TABLE_KINDS = frozenset({"relational_table", "relational_view"})
+
+
+def _external_catalog_prefixes(index: list[dict[str, Any]]) -> set[str]:
+    """First path segments of catalog resources. Empty when the datasource has no catalogs."""
+
+    return {
+        str(row.get("path") or "").lower()
+        for row in index
+        if row.get("kind") == "catalog" and row.get("path")
+    }
 _TIME_MARKERS = ("date", "time")
 
 # Publish when this version is at least the stored one. Never expires.
@@ -589,12 +599,14 @@ def match_table_paths(
     for resource_path in resource_paths:
         if not resource_path:
             continue
-        suffix = f".{resource_path}"
+        from adg_ext.identity import sql_matches_resource
+
+        prefixes = _external_catalog_prefixes(index)
         hits = [
             row
             for row in index
             if row.get("kind") in _TABLE_KINDS
-            and (row.get("path") == resource_path or str(row.get("path") or "").endswith(suffix))
+            and sql_matches_resource(resource_path, str(row.get("path") or ""), prefixes)
             and not ancestor_disabled(row, by_id)
         ]
         if len(hits) == 1:

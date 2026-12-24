@@ -44,6 +44,7 @@ class DorisConnector(RelationalConnector):
                     self._scan_database(connection, scanned_database_name)
                     for scanned_database_name in database_names
                 ]
+                catalogs = self._scan_external_catalogs(connection)
         except ConnectorDependencyError:
             raise
         except ConnectorOperationError:
@@ -51,7 +52,10 @@ class DorisConnector(RelationalConnector):
         except Exception as error:
             raise ConnectorOperationError(str(error)) from error
 
-        return {"databases": databases}
+        snapshot: dict[str, object] = {"databases": databases}
+        if catalogs:
+            snapshot["catalogs"] = catalogs
+        return snapshot
 
     def _doris_one_shot_connect_args(self) -> dict[str, object]:
         """Return MySQL wire-protocol timeout options for Doris scan connections."""
@@ -65,6 +69,39 @@ class DorisConnector(RelationalConnector):
             "read_timeout": scan_read_timeout,
             "write_timeout": settings.runtime_datasource_write_timeout_seconds,
         }
+
+    def _scan_external_catalogs(self, connection: Any) -> list[dict[str, object]]:
+        """Scan visible external catalogs. Failure leaves the default-catalog scan intact."""
+
+        try:
+            rows = connection.execute(text("SHOW CATALOGS")).mappings().all()
+        except Exception:
+            return []
+        catalogs: list[dict[str, object]] = []
+        extra = 0
+        limit = get_settings().metadata_scan_max_databases
+        for row in rows:
+            name = str(next(iter(row.values()), "")).strip()
+            if not name or name.lower() == "default_catalog":
+                continue
+            try:
+                connection.execute(text(f"SET CATALOG `{name.replace('`', '')}`"))
+                database_names = self._list_database_names(connection)
+                scanned = []
+                for database_name in database_names:
+                    if extra >= limit:
+                        break
+                    scanned.append(self._scan_database(connection, database_name))
+                    extra += 1
+                catalogs.append({"name": name, "databases": scanned})
+            except Exception:
+                continue
+            finally:
+                try:
+                    connection.execute(text("SET CATALOG `default_catalog`"))
+                except Exception:
+                    pass
+        return catalogs
 
     def _list_database_names(self, connection: Any) -> list[str]:
         """Discover user-accessible Doris databases from information_schema."""

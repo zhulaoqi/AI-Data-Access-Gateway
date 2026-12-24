@@ -37,6 +37,7 @@ class TableView:
     """One table a statement may reference, with the synced restrictions that apply to it."""
 
     path: str
+    catalog: str = ""
     resource_id: str | None = None
     # None = no synced role restricts this table (only upstream policies apply)
     restricted: bool = False
@@ -47,13 +48,20 @@ class TableView:
     # one entry per role covering the table; None inside = that role has no row filter
     filters: list[FilterDef | None] = field(default_factory=list)
 
-    def matches(self, db: str | None, name: str) -> bool:
+    def matches(self, db: str | None, name: str, catalog: str | None = None) -> bool:
         path = self.path.lower()
         name = name.lower()
+        stored = (catalog or "").strip()
+        if stored.lower() == "default_catalog":
+            stored = ""
+        if stored and db:
+            return path == f"{stored.lower()}.{db.lower()}.{name}"
+        from adg_ext.identity import sql_matches_resource
+
+        prefixes = {self.catalog.lower()} if self.catalog else set()
         if db:
-            key = f"{db.lower()}.{name}"
-            return path == key or path.endswith("." + key)
-        return path == name or path.endswith("." + name)
+            return sql_matches_resource(f"{db}.{name}", path, prefixes)
+        return sql_matches_resource(name, path, prefixes)
 
     def permits(self, column: str) -> bool:
         c = column.lower()
@@ -199,6 +207,14 @@ def _from_tables(select: exp.Select) -> list[tuple[str, str | None, str]]:
     return out
 
 
+def _table_catalog(table: exp.Table) -> str | None:
+    catalog = table.args.get("catalog")
+    if catalog is None:
+        return None
+    name = catalog.name if hasattr(catalog, "name") else str(catalog)
+    return name or None
+
+
 def _plain_ident(name: str) -> bool:
     return bool(name) and name.replace("_", "a").isalnum() and not name[0].isdigit()
 
@@ -277,7 +293,11 @@ def _columns_of_source(
     if isinstance(source, exp.Table):
         if not allow_physical:
             return None
-        found = [v for v in views if v.restricted and v.matches(source.db or None, source.name)]
+        found = [
+            v
+            for v in views
+            if v.restricted and v.matches(source.db or None, source.name, _table_catalog(source))
+        ]
         if len(found) != 1:
             return None
         columns = found[0].projection_columns()

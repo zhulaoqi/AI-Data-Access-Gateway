@@ -36,6 +36,7 @@ from adg_ext.caller import stamp as stamp_caller
 from adg_ext.config import get_ext_settings
 from adg_ext.credential_usage import note_api_key
 from adg_ext.fingerprint import sql_fingerprint
+from adg_ext.identity import stored_catalog
 from adg_ext.killer import kill_query
 from adg_ext.metrics import get_query_metrics, reset_query_metrics
 from adg_ext.models import ExtDatasourceCapacity
@@ -168,6 +169,7 @@ def build_views(
         scopes = ctx.scopes.get(resource.id, [])
         view = TableView(
             path=resource.path,
+            catalog=_catalog_of_resource(session, resource),
             resource_id=resource.id,
             restricted=bool(scopes),
             columns=frozenset(columns[resource.id]),
@@ -461,7 +463,12 @@ def run(
     if len(actual) != len(verdict.result.accessed_resources) or not {r.id for r in actual}.issubset(
         declared_ids
     ):
-        denied = inaccessible_tables(verdict.result.accessed_resources, actual, declared_ids)
+        denied = inaccessible_tables(
+            verdict.result.accessed_resources,
+            actual,
+            declared_ids,
+            catalog_prefixes=_catalog_prefixes(svc, actual),
+        )
         reason = (
             ",".join(f"table_not_accessible:{path}" for path in denied) or "table_not_accessible"
         )
@@ -949,8 +956,41 @@ def _run_connector(
     return "connector_operation_error"
 
 
+def _catalog_of_resource(session: Any, resource: Resource) -> str:
+    current = resource
+    seen: set[str] = set()
+    while current.parent_id and current.parent_id not in seen:
+        seen.add(current.parent_id)
+        parent = session.get(Resource, current.parent_id)
+        if parent is None:
+            break
+        if parent.kind == "catalog":
+            return stored_catalog(parent.name)
+        current = parent
+    return ""
+
+
+def _catalog_prefixes(svc: Any, actual: list[Resource]) -> set[str]:
+    if not actual:
+        return set()
+    session = getattr(svc, "_session", None)
+    if session is None:
+        return set()
+    names = session.execute(
+        select(Resource.name).where(
+            Resource.datasource_id == actual[0].datasource_id,
+            Resource.kind == "catalog",
+            Resource.status == "active",
+        )
+    ).scalars()
+    return {stored_catalog(name).lower() for name in names if stored_catalog(name)}
+
+
 def inaccessible_tables(
-    accessed: list[str], actual: list[Resource], declared_ids: set[str]
+    accessed: list[str],
+    actual: list[Resource],
+    declared_ids: set[str],
+    catalog_prefixes: set[str] | None = None,
 ) -> list[str]:
     """SQL paths that do not uniquely match a declared, authorised resource.
 
@@ -965,7 +1005,13 @@ def inaccessible_tables(
         token = _table_token(path)
         if not token:
             continue
-        hits = [item for item in allowed if item == path or item.endswith("." + path)]
+        from adg_ext.identity import sql_matches_resource
+
+        hits = [
+            item
+            for item in allowed
+            if sql_matches_resource(path, item, catalog_prefixes)
+        ]
         if len(hits) != 1:
             denied.append(token)
     return denied
