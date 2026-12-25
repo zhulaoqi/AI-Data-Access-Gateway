@@ -330,7 +330,9 @@ class CatalogJobs:
                 logger.info(kv(event="catalog_scan_skipped", datasource=name, reason="deleted"))
                 continue
             with self._factory() as session:
-                role_ids = SyncService(session, self._registry).rebind_synced_roles()
+                role_ids = SyncService(session, self._registry).rebind_synced_roles(
+                    commit_each=True
+                )
                 session.commit()
                 refresh_catalog(session, datasource_id)
                 for role_id in role_ids:

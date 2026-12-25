@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
 import pytest
+import sqlglot
 
 from adg_ext.guard import Operations, check, dialect_for
 
@@ -283,3 +284,13 @@ def test_postgres_rejects_file_access_and_system_schemas() -> None:
     for sql, reason in cases.items():
         result = verdict(sql, "postgres")
         assert reason in result.reasons, (sql, result.reasons)
+
+
+def test_guard_accepts_an_already_parsed_statement() -> None:
+    sql = "select id from shop.orders"
+    parsed = sqlglot.parse_one(sql, read="mysql")
+    from_sql = verdict(sql, "mysql")
+    from_tree = verdict(sql, "mysql", statement=parsed)
+    assert from_tree.allowed == from_sql.allowed
+    assert from_tree.reasons == from_sql.reasons
+    assert from_tree.result.normalized_sql == from_sql.result.normalized_sql

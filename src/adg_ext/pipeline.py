@@ -257,7 +257,7 @@ def _note_disclosure(
     reason: str | None,
     values: list[str] | None,
 ) -> None:
-    """One line, and the same fields on the audit row, so a missing header is distinct from a missed splice."""
+    """Audit fields for disclosure; a missing header is distinct from a missed splice."""
 
     from adg_ext.disclosure import trace
 
@@ -396,7 +396,12 @@ def run(
 
     session = svc._session
     clock = stage_clock or StageClock()
-    ctx = ctxmod.load(session, user_id=identity.user_id, role_ids=identity.roles)
+    ctx = ctxmod.load(
+        session,
+        user_id=identity.user_id,
+        role_ids=identity.roles,
+        resource_ids=resource_ids,
+    )
     if not ctx.managed:
         return None
     clock.mark("reload_scope")
@@ -468,6 +473,7 @@ def run(
         operations=ctx.operations,
         time_columns=time_columns,
         reject_wildcards=reject_wildcards,
+        statement=parsed[0] if parsed and len(parsed) == 1 else None,
     )
     clock.mark("guard")
     if not verdict.allowed:

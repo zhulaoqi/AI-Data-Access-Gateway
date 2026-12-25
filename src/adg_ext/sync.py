@@ -664,7 +664,9 @@ class SyncService:
             raise ExtSyncError(409, f"table {key} not found in {datasource_name}")
         return matches[0]
 
-    def rebind_synced_roles(self, *, wait_seconds: float = 8.0) -> Sequence[str]:
+    def rebind_synced_roles(
+        self, *, wait_seconds: float = 8.0, commit_each: bool = False
+    ) -> Sequence[str]:
         """Point synced grants at the resources currently stored for those table paths.
 
         A catalog rewrite keeps a resource id when the path is unchanged. A table that
@@ -681,12 +683,15 @@ class SyncService:
             last_error: Exception | None = None
             for attempt in range(3):
                 try:
+                    if commit_each:
+                        return self._rebind_synced_roles_locked(commit_each=True)
                     with self._s.begin_nested():
                         return self._rebind_synced_roles_locked()
                 except OperationalError as error:
                     last_error = error
                     if not _lock_wait(error) or attempt == 2:
                         raise
+                    self._s.rollback()
                     logger.warning(
                         kv(event="role_tables_rebind_retry", attempt=attempt + 1)
                     )
@@ -697,7 +702,7 @@ class SyncService:
         finally:
             release_rebind_lock(self._s, token)
 
-    def _rebind_synced_roles_locked(self) -> Sequence[str]:
+    def _rebind_synced_roles_locked(self, *, commit_each: bool = False) -> Sequence[str]:
         rebound = []
         roles = [
             row
@@ -722,6 +727,8 @@ class SyncService:
                 continue
             self._bind_role_tables(role, spec, missing_ok=True)
             rebound.append(role.id)
+            if commit_each:
+                self._s.commit()
         filters = list(
             self._s.execute(
                 select(ExtSyncObject).where(ExtSyncObject.object_type == "row_filter")
@@ -741,6 +748,8 @@ class SyncService:
             if self._row_filters_current(role_id, spec):
                 continue
             self._write_row_filters(role_id, spec, missing_ok=True)
+            if commit_each:
+                self._s.commit()
         if rebound:
             logger.info(kv(event="role_tables_rebound", roles=len(rebound)))
         return rebound

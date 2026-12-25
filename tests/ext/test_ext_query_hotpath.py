@@ -40,6 +40,35 @@ def test_stage_clock_records_each_named_step() -> None:
     assert all(isinstance(value, int) and value >= 0 for value in stages.values())
 
 
+def test_load_can_keep_only_the_tables_this_query_uses(db_session: Session) -> None:
+    db_session.add(ExtRoleSpec(role_id="role-1", operations_json="{}", limits_json="{}"))
+    db_session.add(
+        ExtRoleTable(
+            role_id="role-1",
+            resource_id="res_orders",
+            allow_json='["id"]',
+            deny_json="[]",
+            mask_json="{}",
+        )
+    )
+    db_session.add(
+        ExtRoleTable(
+            role_id="role-1",
+            resource_id="res_payroll",
+            allow_json='["id"]',
+            deny_json="[]",
+            mask_json="{}",
+        )
+    )
+    db_session.flush()
+
+    narrowed = load(
+        db_session, user_id=None, role_ids=["role-1"], resource_ids=["res_orders"]
+    )
+    assert set(narrowed.scopes) == {"res_orders"}
+    assert narrowed.has_role_spec is True
+
+
 def test_role_scope_cache_drops_after_refresh(db_session: Session) -> None:
     db_session.add(
         Resource(

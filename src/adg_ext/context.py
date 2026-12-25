@@ -222,17 +222,28 @@ def _parsed_role(session: Session, role_id: str) -> dict[str, Any]:
     return parsed
 
 
-def load(session: Session, *, user_id: str | None, role_ids: Iterable[str]) -> ExtContext:
+def load(
+    session: Session,
+    *,
+    user_id: str | None,
+    role_ids: Iterable[str],
+    resource_ids: Iterable[str] | None = None,
+) -> ExtContext:
     roles = list(role_ids)
     ctx = ExtContext(role_ids=roles)
     if not roles:
         return ctx
+    wanted = None if resource_ids is None else {str(item) for item in resource_ids if item}
     spec_rows: list[dict[str, Any]] = []
     for role_id in roles:
         parsed = _parsed_role(session, role_id)
         for scope in parsed["scopes"]:
+            if wanted is not None and scope.resource_id not in wanted:
+                continue
             ctx.scopes.setdefault(scope.resource_id, []).append(scope)
         for resource_id, spec in parsed["filters"]:
+            if wanted is not None and resource_id not in wanted:
+                continue
             ctx.row_filters.setdefault(resource_id, []).append(spec)
         spec_rows.extend(parsed["specs"])
     specs = spec_rows

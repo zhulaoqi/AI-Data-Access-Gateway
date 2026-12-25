@@ -24,6 +24,8 @@ class _MemoryRedis:
     def get(self, key: str) -> str | None:
         if self.fail_get:
             raise ConnectionError("down")
+        if key in self.ver:
+            return self.ver[key]
         return self.store.get(key)
 
     def incr(self, key: str) -> int:

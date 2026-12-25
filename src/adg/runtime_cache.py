@@ -33,6 +33,8 @@ PREFIX = "{sqlgw}:hot:"
 _VERSION_PREFIX = "{sqlgw}:hotver:"
 _SEQUENCE_PREFIX = "{sqlgw}:hotseq:"
 _TABLE_KINDS = frozenset({"relational_table", "relational_view"})
+_LOCAL: dict[str, tuple[int | None, Any]] = {}
+_POLICY_MODELS: tuple[int | None, dict[str, list[ResourcePolicy]]] | None = None
 
 
 def _external_catalog_prefixes(index: list[dict[str, Any]]) -> set[str]:
@@ -115,28 +117,68 @@ def read_cached(key: str) -> Any | None:
     return found
 
 
+def drop_local_hot() -> None:
+    """Forget process copies. Tests call this between cases."""
+
+    global _POLICY_MODELS
+    _LOCAL.clear()
+    _POLICY_MODELS = None
+
+
+def _local_hit(key: str) -> Any:
+    if get_client() is None:
+        return _MISS
+    version = cache_version(key)
+    cached = _LOCAL.get(key)
+    if cached is None:
+        return _MISS
+    cached_version, value = cached
+    if version is None or cached_version == version:
+        return value
+    _LOCAL.pop(key, None)
+    return _MISS
+
+
+def _local_store(key: str, value: Any) -> None:
+    if get_client() is None:
+        return
+    _LOCAL[key] = (cache_version(key), value)
+
+
 def remember(key: str, load: Callable[[], Any]) -> Any:
     """Return the cached JSON value, or load it and store the copy if still absent."""
 
+    local = _local_hit(key)
+    if local is not _MISS:
+        return local
     found = _read(key)
     if found is not _MISS:
+        _local_store(key, found)
         return found
     value = load()
     _fill(key, value)
+    _local_store(key, value)
     return value
 
 
 def refresh(key: str, load: Callable[[], Any]) -> None:
     """Replace the cached copy with a fresh load. Never raises and never expires the key."""
 
+    _LOCAL.pop(key, None)
     version = _next_version(key)
     loaded = _try_load(load)
     if loaded is _MISS:
         logger.warning("event=hot_cache_refresh_load_failed key=%s", key)
         _drop(key, version)
         return
-    if _publish(key, version, loaded) == "error":
+    published = _publish(key, version, loaded)
+    if published == "error":
         _drop(key, version)
+        return
+    if published == "stored":
+        _local_store(key, loaded)
+    else:
+        _LOCAL.pop(key, None)
 
 
 def _data_key(key: str) -> str:
@@ -212,6 +254,9 @@ def _publish(key: str, version: int, value: Any) -> str:
 
 
 def _drop(key: str, version: int) -> None:
+    _LOCAL.pop(key, None)
+    if key == "policies":
+        drop_policy_models()
     _eval(_DROP, key, version, None)
 
 
@@ -270,9 +315,11 @@ def _policy_model(row: dict[str, Any]) -> ResourcePolicy:
 
 
 def drop_policy_models() -> None:
-    """Kept for callers that refresh policies; models are rebuilt from the hot copy."""
+    """Drop the process copy of resource policies after a refresh."""
 
-    return None
+    global _POLICY_MODELS
+    _POLICY_MODELS = None
+    _LOCAL.pop("policies", None)
 
 
 def load_policies(session: Session) -> dict[str, list[ResourcePolicy]]:
@@ -287,14 +334,25 @@ def load_policies(session: Session) -> dict[str, list[ResourcePolicy]]:
             grouped.setdefault(policy.action, []).append(_policy_row(policy))
         return grouped
 
+    global _POLICY_MODELS
+    version = cache_version("policies")
+    cached = _POLICY_MODELS
+    if (
+        get_client() is not None
+        and cached is not None
+        and (version is None or cached[0] == version)
+    ):
+        return cached[1]
     raw = remember("policies", load)
     if not isinstance(raw, dict):
         return {}
-    return {
+    built = {
         str(action): [_policy_model(row) for row in rows if isinstance(row, dict)]
         for action, rows in raw.items()
         if isinstance(rows, list)
     }
+    _POLICY_MODELS = (version, built)
+    return built
 
 
 def bump_visible_epoch() -> None:

@@ -88,7 +88,7 @@ def install(app: FastAPI, session_factory: sessionmaker[Session]) -> None:
     registry.register("postgres", ScopedPostgresConnector)
     try:
         with session_factory() as session:
-            SyncService(session, registry).rebind_synced_roles()
+            SyncService(session, registry).rebind_synced_roles(commit_each=True)
             session.commit()
     except Exception:
         logger.warning(kv(event="role_tables_rebind_failed"), exc_info=True)

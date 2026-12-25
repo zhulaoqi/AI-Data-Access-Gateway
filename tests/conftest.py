@@ -31,7 +31,7 @@ def db_session(session_factory: sessionmaker[Session]) -> Generator[Session, Non
 
 @pytest.fixture(autouse=True)
 def _clear_query_process_caches() -> Generator[None, None, None]:
-    from adg.runtime_cache import drop_policy_models
+    from adg.runtime_cache import drop_local_hot, drop_policy_models
     from adg_ext import context as ctxmod
 
     ctxmod._ROLE_LOCAL.clear()
@@ -39,9 +39,11 @@ def _clear_query_process_caches() -> Generator[None, None, None]:
     ctxmod._ROLE_VER.clear()
     ctxmod.drop_grant_rows()
     drop_policy_models()
+    drop_local_hot()
     yield
     ctxmod._ROLE_LOCAL.clear()
     ctxmod._PARSED_ROLE.clear()
     ctxmod._ROLE_VER.clear()
     ctxmod.drop_grant_rows()
     drop_policy_models()
+    drop_local_hot()

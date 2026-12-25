@@ -329,6 +329,7 @@ def check(
     time_columns: set[str] | None = None,
     now: datetime | None = None,
     reject_wildcards: bool = True,
+    statement: exp.Expression | None = None,
 ) -> GuardVerdict:
     """Validate ``sql`` for ``dialect``; the verdict carries every rejection reason found."""
 
@@ -341,7 +342,7 @@ def check(
         dialect=dialect,
     )
     try:
-        statements = _statements(sql, dialect)
+        statements = [statement.copy()] if statement is not None else _statements(sql, dialect)
     except sqlglot.errors.SqlglotError:
         # Navicat 连的是 MySQL 协议入口，打开表时用反引号。PostgreSQL 解析会直接失败。
         translated = _mysql_quoted_as_postgres(sql) if dialect == "postgres" else None
@@ -363,7 +364,7 @@ def check(
     _strip_optimizer_hints(statement)
     for node in statement.walk():
         node.comments = None
-    upstream = guard.check(statement.sql(dialect=dialect))
+    upstream = guard.check_statement(statement.copy())
     reasons = _structural_reasons(statement, dialect)
     reasons += [r for r in upstream.rejection_reasons if r not in reasons]
     ops = operations or Operations()
