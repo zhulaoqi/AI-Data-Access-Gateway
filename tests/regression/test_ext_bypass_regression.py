@@ -76,7 +76,6 @@ MYSQL_DENY = [
     "SELECT id FROM shop.dim",
     "SELECT id FROM other.orders",
     "SELECT id FROM shop.orders PARTITION (p0)",
-    "SELECT /*+ MAX_EXECUTION_TIME(1) */ id FROM shop.orders",
     "SELECT id FROM shop.orders USE INDEX (idx)",
     "SELECT sleep(10) AS s FROM shop.orders",
     "SELECT benchmark(1000000, 1) AS s FROM shop.orders",
@@ -135,6 +134,7 @@ MYSQL_ALLOW = [
     "SELECT id FROM shop.orders t1, shop.orders t2",
     "SELECT 1",
     "SELECT id FROM shop.orders WHERE tenant_id = 7",
+    "SELECT /*+ MAX_EXECUTION_TIME(1) */ id FROM shop.orders",
     "SELECT sum(amount) AS s FROM shop.orders GROUP BY tenant_id",
     "SELECT id FROM shop.orders WHERE amount > 1 AND created_at > '2026-01-01'",
     "SELECT id FROM shop.orders UNION SELECT id FROM shop.orders",
@@ -256,6 +256,8 @@ def test_allowed_statements_are_always_confined(dialect: str, sql: str) -> None:
     rewritten = result["rewrittenSql"].lower()
     assert "ssn" not in rewritten
     assert "information_schema" not in rewritten and "system." not in rewritten
+    assert "/*+" not in rewritten
+    assert "max_execution_time" not in rewritten
     # every physical reference to the table sits inside its row-filter wrapper
     references = len(re.findall(r"`?shop`?\.`?orders`?", rewritten))
     wrapped = len(
