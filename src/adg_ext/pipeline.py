@@ -89,6 +89,12 @@ def effective_datasource_capacity(
     return max(1, connection_budget), max(1, query_concurrency)
 
 
+def _elapsed_ms(started: float) -> int:
+    """Whole milliseconds since ``started`` (``time.monotonic``)."""
+
+    return max(0, int((time.monotonic() - started) * 1000))
+
+
 def release_connection(session: Any) -> None:
     """Return the session's pooled connection (ends the read transaction).
 
@@ -321,15 +327,18 @@ class _Run:
     def __init__(self, fn: Any) -> None:
         self.result: QueryResult | None = None
         self.error: BaseException | None = None
+        self.elapsed_ms = 0
         self._done = threading.Event()
         self._thread = threading.Thread(target=self._go, args=(fn,), daemon=True)
 
     def _go(self, fn: Any) -> None:
+        started = time.monotonic()
         try:
             self.result = fn()
         except BaseException as error:
             self.error = error
         finally:
+            self.elapsed_ms = _elapsed_ms(started)
             self._done.set()
 
     def start(self) -> None:
@@ -387,6 +396,7 @@ def run(
     ctx = ctxmod.load(session, user_id=identity.user_id, role_ids=identity.roles)
     if not ctx.managed:
         return None
+    started_wall = time.monotonic()
     note_api_key(session, api_key_id)
     settings = get_settings()
     audit_meta = _audit_meta(request_id, audit_extra)
@@ -551,6 +561,7 @@ def run(
         original_query=query,
         request_id=request_id,
         audit_extra=audit_meta,
+        started_wall=started_wall,
     )
 
 
@@ -571,6 +582,7 @@ def _execute(
     original_query: str,
     request_id: str | None,
     audit_extra: dict[str, Any],
+    started_wall: float,
 ) -> dict[str, Any]:
     session = svc._session
     datasource_id = datasource.id
@@ -636,7 +648,6 @@ def _execute(
     final = "failed"  # the outcome label unless a branch below says otherwise
     try:
         tagged = f"/* grant={identity.user_id},req={query_id} */ {final_sql}"
-        started_wall = time.monotonic()
         event = svc._audit.record_event(
             user_id=identity.user_id,
             api_key_id=api_key_id,
@@ -680,8 +691,7 @@ def _execute(
             final = ""
             return {"status": "rejected", "reason": "audit_unavailable"}
 
-        engine_started = time.monotonic()
-        outcome = _run_connector(
+        outcome, engine_ms = _run_connector(
             svc,
             datasource,
             tagged,
@@ -691,13 +701,12 @@ def _execute(
             ticket,
             connection_budget,
         )
-        engine_ms = int((time.monotonic() - engine_started) * 1000)
-        duration_ms = int((time.monotonic() - started_wall) * 1000)
-        get_query_metrics().observe_duration(duration_ms / 1000, datasource_id)
         metadata: dict[str, Any] = dict(json_loads(event.metadata_json))
-        metadata.update(phase="completed", duration_ms=duration_ms, engine_ms=engine_ms)
 
         if isinstance(outcome, str):  # an error type
+            duration_ms = max(engine_ms, _elapsed_ms(started_wall))
+            get_query_metrics().observe_duration(duration_ms / 1000, datasource_id)
+            metadata.update(phase="completed", duration_ms=duration_ms, engine_ms=engine_ms)
             final = _OUTCOME_OF_ERROR.get(outcome, "failed")
             event.decision = "error"
             event.reason = outcome
@@ -744,7 +753,16 @@ def _execute(
             and statement_limit >= effective_limit
             and len(rows) >= effective_limit
         )
-        metadata.update(rows=len(rows), truncated=truncated, masked_columns=masked_columns)
+        duration_ms = max(engine_ms, _elapsed_ms(started_wall))
+        get_query_metrics().observe_duration(duration_ms / 1000, datasource_id)
+        metadata.update(
+            phase="completed",
+            duration_ms=duration_ms,
+            engine_ms=engine_ms,
+            rows=len(rows),
+            truncated=truncated,
+            masked_columns=masked_columns,
+        )
         event.metadata_json = _dumps(metadata)
         _persist(session)
         final = "completed"
@@ -906,8 +924,8 @@ def _run_connector(
     limits: dict[str, int],
     ticket: Ticket,
     connection_budget: int,
-) -> QueryResult | str:
-    """Execute on a worker thread; returns the result or an error-type string."""
+) -> tuple[QueryResult | str, int]:
+    """Execute on a worker thread; returns the result or an error-type string, plus engine ms."""
 
     timeout = min(float(limits["queryTimeoutSeconds"]), float(MAX_QUERY_TIMEOUT_SECONDS))
     config = dict(datasource.config())
@@ -922,32 +940,37 @@ def _run_connector(
         kill_query(datasource.type, dict(datasource.config()), query_id)
 
     ticket.on_cancel(kill)
+    engine_started = time.monotonic()
     runner = _Run(lambda: connector.execute_query(config, sql, limit))
     runner.start()
+
+    def engine_ms() -> int:
+        return runner.elapsed_ms if runner.elapsed_ms else _elapsed_ms(engine_started)
+
     if not _wait_for_query(runner, timeout, ticket):
         kill()
         runner.wait(5.0)
         breaker.release_probe()
-        return "query_timeout"
+        return "query_timeout", engine_ms()
     if ticket.cancelled:
         breaker.release_probe()
-        return "query_cancelled"
+        return "query_cancelled", engine_ms()
     error = runner.error
     if error is None and runner.result is not None:
         breaker.success()
         get_share().note_success(datasource.id)
-        return runner.result
+        return runner.result, runner.elapsed_ms
     if isinstance(error, ConnectorDependencyError):
         breaker.release_probe()
-        return "connector_dependency_error"
+        return "connector_dependency_error", engine_ms()
     if isinstance(error, ConnectorOperationError):
         if is_infra_failure(error):
             breaker.failure()
             get_share().note_failure(datasource.id, breaker.threshold, breaker.open_seconds)
-            return "datasource_unavailable"
+            return "datasource_unavailable", engine_ms()
         breaker.success()  # the datasource answered; the query itself was at fault
         get_share().note_success(datasource.id)
-        return "connector_operation_error"
+        return "connector_operation_error", engine_ms()
     breaker.release_probe()
     logger.error(
         kv(
@@ -957,7 +980,7 @@ def _run_connector(
             error=type(error).__name__,
         )
     )
-    return "connector_operation_error"
+    return "connector_operation_error", engine_ms()
 
 
 def _catalog_of_resource(session: Any, resource: Resource) -> str:
