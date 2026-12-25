@@ -84,6 +84,25 @@ return 1
 """
 
 
+def cache_version(key: str) -> int | None:
+    """Published version of one hot key. ``None`` when Redis is absent or has no version yet."""
+
+    client = get_client()
+    if client is None:
+        return None
+    try:
+        raw = client.get(_version_key(key))
+    except Exception:
+        logger.warning("event=hot_cache_read_failed key=%s", key, exc_info=True)
+        return None
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def read_cached(key: str) -> Any | None:
     """Return the stored copy, or ``None`` when there is nothing to patch.
 

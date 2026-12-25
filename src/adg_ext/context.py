@@ -8,13 +8,14 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from adg.runtime_cache import refresh, remember
+from adg.runtime_cache import cache_version, refresh, remember
 from adg_ext.guard import Operations
 from adg_ext.models import ExtRoleSpec, ExtRoleTable, ExtRowFilterPolicy, ExtUserAttribute
 from adg_ext.params import ParamSpec
 
 _ROLE_LOCAL: dict[str, dict[str, Any]] = {}
 _PARSED_ROLE: dict[str, dict[str, Any]] = {}
+_ROLE_VER: dict[str, int | None] = {}
 _GRANT_ROWS: dict[tuple[str, ...], list[dict[str, str]]] = {}
 
 
@@ -93,13 +94,20 @@ def _loads(text: str, default: Any) -> Any:
 def _role_bundle(session: Session, role_id: str) -> dict[str, Any]:
     """Tables, row filters and the spec of one role. Cached; refreshed when the role is synced."""
 
+    version = cache_version(f"role:{role_id}")
     local = _ROLE_LOCAL.get(role_id)
-    if local is not None:
+    if local is not None and (version is None or _ROLE_VER.get(role_id) == version):
         return local
+    if local is not None:
+        _ROLE_LOCAL.pop(role_id, None)
+        _PARSED_ROLE.pop(role_id, None)
+        _ROLE_VER.pop(role_id, None)
+        _GRANT_ROWS.clear()
     raw = remember(f"role:{role_id}", lambda: _role_rows(session, role_id))
     if not isinstance(raw, dict):
         raw = {"tables": [], "filters": [], "specs": []}
     _ROLE_LOCAL[role_id] = raw
+    _ROLE_VER[role_id] = version
     return raw
 
 
@@ -108,6 +116,7 @@ def refresh_role(session: Session, role_id: str) -> None:
 
     _ROLE_LOCAL.pop(role_id, None)
     _PARSED_ROLE.pop(role_id, None)
+    _ROLE_VER.pop(role_id, None)
     _GRANT_ROWS.clear()
     refresh(f"role:{role_id}", lambda: _role_rows(session, role_id))
 
@@ -175,10 +184,10 @@ def _role_rows(session: Session, role_id: str) -> dict[str, Any]:
 
 
 def _parsed_role(session: Session, role_id: str) -> dict[str, Any]:
+    bundle = _role_bundle(session, role_id)
     cached = _PARSED_ROLE.get(role_id)
     if cached is not None:
         return cached
-    bundle = _role_bundle(session, role_id)
     scopes: list[TableScope] = []
     for row in bundle.get("tables") or []:
         if not isinstance(row, dict):

@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import delete, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from adg.app.log_config import kv
@@ -45,9 +45,36 @@ from adg_ext.models import (
     ExtUserAttribute,
 )
 from adg_ext.params import ParamSpec
+from adg_ext.rebind_lock import release_rebind_lock, try_acquire_rebind_lock
 from adg_ext.rowfilter import compile_template
 
 logger = logging.getLogger(__name__)
+
+
+def _lock_wait(error: OperationalError) -> bool:
+    orig = getattr(error, "orig", error)
+    args = getattr(orig, "args", ())
+    if not isinstance(args, tuple) or not args:
+        return False
+    return bool(args[0] == 1205)
+
+
+def _json_obj(text: str | None) -> dict[str, Any]:
+    try:
+        value = json.loads(text or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _json_list(text: str | None) -> list[str]:
+    try:
+        value = json.loads(text or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value]
 
 PREFIX = "gw:"
 TYPES = (
@@ -637,7 +664,7 @@ class SyncService:
             raise ExtSyncError(409, f"table {key} not found in {datasource_name}")
         return matches[0]
 
-    def rebind_synced_roles(self) -> Sequence[str]:
+    def rebind_synced_roles(self, *, wait_seconds: float = 8.0) -> Sequence[str]:
         """Point synced grants at the resources currently stored for those table paths.
 
         A catalog rewrite keeps a resource id when the path is unchanged. A table that
@@ -646,6 +673,31 @@ class SyncService:
         Missing tables stay unbound so the catalog write can still finish.
         """
 
+        token = try_acquire_rebind_lock(self._s, wait_seconds=wait_seconds)
+        if token is None:
+            logger.info(kv(event="role_tables_rebind_skipped", reason="lock_held"))
+            return []
+        try:
+            last_error: Exception | None = None
+            for attempt in range(3):
+                try:
+                    with self._s.begin_nested():
+                        return self._rebind_synced_roles_locked()
+                except OperationalError as error:
+                    last_error = error
+                    if not _lock_wait(error) or attempt == 2:
+                        raise
+                    logger.warning(
+                        kv(event="role_tables_rebind_retry", attempt=attempt + 1)
+                    )
+                    time.sleep(0.2 * (attempt + 1))
+            if last_error is not None:
+                raise last_error
+            return []
+        finally:
+            release_rebind_lock(self._s, token)
+
+    def _rebind_synced_roles_locked(self) -> Sequence[str]:
         rebound = []
         roles = [
             row
@@ -665,6 +717,9 @@ class SyncService:
             role = self._s.get(Role, row.external_id)
             if role is None:
                 continue
+            if self._role_bindings_current(role, spec):
+                rebound.append(role.id)
+                continue
             self._bind_role_tables(role, spec, missing_ok=True)
             rebound.append(role.id)
         filters = list(
@@ -683,6 +738,8 @@ class SyncService:
                 role_id = self._external_id("role", str(spec.get("role", "")), "role")
             except ExtSyncError:
                 continue
+            if self._row_filters_current(role_id, spec):
+                continue
             self._write_row_filters(role_id, spec, missing_ok=True)
         if rebound:
             logger.info(kv(event="role_tables_rebound", roles=len(rebound)))
@@ -698,6 +755,110 @@ class SyncService:
         role.status = "active"
         self._bind_role_tables(role, spec, missing_ok=False)
         return role.id
+
+    def _role_bindings_current(self, role: Role, spec: dict[str, Any]) -> bool:
+        """True when the stored grant already matches this spec and the live catalog."""
+
+        operations = dict(spec.get("operations") or {})
+        if spec.get("disclosure") and "disclosure" not in operations:
+            operations["disclosure"] = spec["disclosure"]
+        spec_row = self._s.get(ExtRoleSpec, role.id)
+        if spec_row is None:
+            return False
+        if _json_obj(spec_row.operations_json) != operations:
+            return False
+        if _json_obj(spec_row.limits_json) != dict(spec.get("limits") or {}):
+            return False
+        desired: dict[str, dict[str, Any]] = {}
+        indexes: dict[str, dict[str, Resource | None]] = {}
+        for table in list(spec.get("tables") or []):
+            datasource_name = str(table["datasource"])
+            index = indexes.get(datasource_name)
+            if index is None:
+                try:
+                    index = self._resource_index(datasource_name)
+                except ExtSyncError:
+                    return False
+                indexes[datasource_name] = index
+            from adg_ext.identity import resource_path, stored_catalog
+
+            key = resource_path(
+                stored_catalog(table.get("catalog")),
+                str(table["database"]),
+                str(table["table"]),
+            )
+            resource = index.get(key)
+            if resource is None:
+                continue
+            allow = sorted({str(c) for c in table.get("allow") or []})
+            deny = sorted({str(c) for c in table.get("deny") or []})
+            mask = {str(k): str(v) for k, v in (table.get("mask") or {}).items()}
+            desired[resource.id] = {"allow": allow, "deny": deny, "mask": mask}
+        current_rows = list(
+            self._s.execute(select(ExtRoleTable).where(ExtRoleTable.role_id == role.id)).scalars()
+        )
+        if {row.resource_id for row in current_rows} != set(desired):
+            return False
+        for row in current_rows:
+            wanted = desired[row.resource_id]
+            if _json_list(row.allow_json) != wanted["allow"]:
+                return False
+            if _json_list(row.deny_json) != wanted["deny"]:
+                return False
+            if _json_obj(row.mask_json) != wanted["mask"]:
+                return False
+        policy_ids = {
+            row.resource_id
+            for row in self._s.execute(
+                select(ResourcePolicy).where(
+                    ResourcePolicy.subject_type == "role",
+                    ResourcePolicy.subject_id == role.id,
+                    ResourcePolicy.effect == "allow",
+                    ResourcePolicy.action == "read",
+                )
+            ).scalars()
+            if row.resource_id
+        }
+        if policy_ids != set(desired):
+            return False
+        expected_masks = {
+            (resource_id, column, _MASK_STRATEGIES[method][0])
+            for resource_id, wanted in desired.items()
+            for column, method in dict(wanted["mask"]).items()
+            if method in _MASK_STRATEGIES
+        }
+        current_masks = {
+            (row.resource_id, row.field_name, row.strategy)
+            for row in self._s.execute(
+                select(MaskingPolicy).where(
+                    MaskingPolicy.subject_type == "role",
+                    MaskingPolicy.subject_id == role.id,
+                )
+            ).scalars()
+        }
+        return current_masks == expected_masks
+
+    def _row_filters_current(self, role_id: str, spec: dict[str, Any]) -> bool:
+        desired: dict[str, str] = {}
+        for item in spec.get("filters") or []:
+            from adg_ext.identity import stored_catalog
+
+            catalog = stored_catalog(item.get("catalog"))
+            database = str(item["database"])
+            if catalog:
+                database = f"{catalog}.{database}"
+            try:
+                resource = self._resource_for(str(item["datasource"]), database, str(item["table"]))
+            except ExtSyncError:
+                continue
+            desired[resource.id] = str(item["where"])
+        current = {
+            row.resource_id: row.where_text
+            for row in self._s.execute(
+                select(ExtRowFilterPolicy).where(ExtRowFilterPolicy.role_id == role_id)
+            ).scalars()
+        }
+        return current == desired
 
     def _bind_role_tables(self, role: Role, spec: dict[str, Any], *, missing_ok: bool) -> None:
         self._clear_role(role.id)

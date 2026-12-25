@@ -79,6 +79,49 @@ def test_role_scope_cache_drops_after_refresh(db_session: Session) -> None:
     assert "res_orders" not in fresh.scopes
 
 
+def test_role_cache_reloads_when_another_replica_publishes_a_new_version(
+    db_session: Session, monkeypatch: object
+) -> None:
+    db_session.add(
+        Resource(
+            id="res_orders",
+            datasource_id="ds1",
+            kind="relational_table",
+            name="orders",
+            path="shop.orders",
+            display_name="orders",
+            query_language="sql",
+            status="active",
+            metadata_json="{}",
+        )
+    )
+    db_session.add(ExtRoleSpec(role_id="role-1", operations_json="{}", limits_json="{}"))
+    db_session.add(
+        ExtRoleTable(
+            role_id="role-1",
+            resource_id="res_orders",
+            allow_json='["id"]',
+            deny_json="[]",
+            mask_json="{}",
+        )
+    )
+    db_session.flush()
+
+    versions = {"role:role-1": 1}
+    monkeypatch.setattr(
+        "adg_ext.context.cache_version",
+        lambda key: versions.get(key),
+    )
+    first = load(db_session, user_id=None, role_ids=["role-1"])
+    assert "res_orders" in first.scopes
+
+    db_session.query(ExtRoleTable).delete()
+    db_session.flush()
+    versions["role:role-1"] = 2
+    fresh = load(db_session, user_id=None, role_ids=["role-1"])
+    assert "res_orders" not in fresh.scopes
+
+
 def _resource(resource_id: str, path: str) -> Resource:
     return Resource(
         id=resource_id,

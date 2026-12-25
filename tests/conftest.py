@@ -36,10 +36,12 @@ def _clear_query_process_caches() -> Generator[None, None, None]:
 
     ctxmod._ROLE_LOCAL.clear()
     ctxmod._PARSED_ROLE.clear()
+    ctxmod._ROLE_VER.clear()
     ctxmod.drop_grant_rows()
     drop_policy_models()
     yield
     ctxmod._ROLE_LOCAL.clear()
     ctxmod._PARSED_ROLE.clear()
+    ctxmod._ROLE_VER.clear()
     ctxmod.drop_grant_rows()
     drop_policy_models()
