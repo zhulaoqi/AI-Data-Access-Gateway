@@ -30,7 +30,7 @@ def test_settings_defaults_are_local_friendly() -> None:
     assert settings.runtime_decrypt_max_values == 100
     assert settings.masking_encryption_key == "change-me-to-a-long-random-masking-key"
     assert settings.secret_kdf_iterations == 390_000
-    assert settings.metadata_scan_max_databases == 25
+    assert settings.metadata_scan_max_databases == 100
     assert settings.datasource_network_allowlist == ""
     assert settings.auth_rate_limit_enabled is True
     assert settings.auth_rate_limit_storage == "memory"

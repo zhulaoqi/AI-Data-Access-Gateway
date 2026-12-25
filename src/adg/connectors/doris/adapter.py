@@ -33,18 +33,23 @@ class DorisConnector(RelationalConnector):
                 if pinned is not None:
                     if not pinned:
                         raise ConnectorOperationError("metadata_scan_databases_empty")
-                    database_names = pinned
+                    if len(pinned) > get_settings().metadata_scan_max_databases:
+                        raise ConnectorOperationError("metadata_scan_database_limit_exceeded")
+                    database_names = [name for name in pinned if "." not in name]
+                    external_targets = [name for name in pinned if "." in name]
                 elif database_name:
                     database_names = [database_name]
+                    external_targets = []
                 else:
                     database_names = self._list_database_names(connection)
                     if len(database_names) > get_settings().metadata_scan_max_databases:
                         raise ConnectorOperationError("metadata_scan_database_limit_exceeded")
+                    external_targets = []
                 databases = [
                     self._scan_database(connection, scanned_database_name)
                     for scanned_database_name in database_names
                 ]
-                catalogs = self._scan_external_catalogs(connection)
+                catalogs = self._scan_pinned_external_catalogs(connection, external_targets)
         except ConnectorDependencyError:
             raise
         except ConnectorOperationError:
@@ -70,34 +75,34 @@ class DorisConnector(RelationalConnector):
             "write_timeout": settings.runtime_datasource_write_timeout_seconds,
         }
 
-    def _scan_external_catalogs(self, connection: Any) -> list[dict[str, object]]:
-        """Scan visible external catalogs. Failure leaves the default-catalog scan intact."""
+    def _scan_pinned_external_catalogs(
+        self, connection: Any, targets: list[str]
+    ) -> list[dict[str, object]]:
+        """Scan only the external ``catalog.db`` entries from the issued scan list."""
 
-        try:
-            rows = connection.execute(text("SHOW CATALOGS")).mappings().all()
-        except Exception:
-            return []
+        grouped: dict[str, list[str]] = {}
+        for item in targets:
+            catalog_name, _, database_name = item.partition(".")
+            catalog_name = catalog_name.strip()
+            database_name = database_name.strip()
+            if not catalog_name or not database_name or catalog_name.lower() == "default_catalog":
+                continue
+            grouped.setdefault(catalog_name, []).append(database_name)
         catalogs: list[dict[str, object]] = []
-        extra = 0
-        limit = get_settings().metadata_scan_max_databases
-        for row in rows:
-            name = str(next(iter(row.values()), "")).strip()
-            if not name or name.lower() == "default_catalog":
-                continue
-            try:
-                # information_schema 属于 default_catalog。SET CATALOG 后再查会得到 5203 / 1252。
-                database_names = self._list_catalog_database_names(connection, name)
-                scanned = []
-                for database_name in database_names:
-                    if extra >= limit:
-                        break
+        for catalog_name, database_names in grouped.items():
+            scanned = []
+            failures = 0
+            for database_name in database_names:
+                if failures >= 2:
+                    break
+                try:
                     scanned.append(
-                        self._scan_catalog_database(connection, name, database_name)
+                        self._scan_catalog_database(connection, catalog_name, database_name)
                     )
-                    extra += 1
-                catalogs.append({"name": name, "databases": scanned})
-            except Exception:
-                continue
+                    failures = 0
+                except Exception:
+                    failures += 1
+            catalogs.append({"name": catalog_name, "databases": scanned})
         return catalogs
 
     def _list_database_names(self, connection: Any) -> list[str]:
@@ -120,32 +125,16 @@ class DorisConnector(RelationalConnector):
         ).mappings().all()
         return [str(row["schema_name"]) for row in rows if str(row["schema_name"]).strip()]
 
-    def _list_catalog_database_names(self, connection: Any, catalog_name: str) -> list[str]:
-        """List databases in an external catalog without leaving default_catalog."""
-
-        rows = (
-            connection.execute(text(f"SHOW DATABASES FROM {self._quote_ident(catalog_name)}"))
-            .mappings()
-            .all()
-        )
-        names: list[str] = []
-        skipped = {
-            "information_schema",
-            "mysql",
-            "performance_schema",
-            "sys",
-            "_statistics_",
-        }
-        for row in rows:
-            name = str(next(iter(row.values()), "")).strip()
-            if name and name.lower() not in skipped:
-                names.append(name)
-        return names
-
     def _scan_catalog_database(
         self, connection: Any, catalog_name: str, database_name: str
     ) -> dict[str, object]:
         """Read tables and columns from an external catalog with SHOW / DESC."""
+
+        batched = self._scan_catalog_database_information_schema(
+            connection, catalog_name, database_name
+        )
+        if batched is not None:
+            return batched
 
         qualified = f"{self._quote_ident(catalog_name)}.{self._quote_ident(database_name)}"
         try:
@@ -184,6 +173,87 @@ class DorisConnector(RelationalConnector):
             "tables": tables,
             "views": views,
         }
+
+    def _scan_catalog_database_information_schema(
+        self, connection: Any, catalog_name: str, database_name: str
+    ) -> dict[str, object] | None:
+        """Read one external database from catalog.information_schema. None means fallback."""
+
+        catalog = self._quote_ident(catalog_name)
+        try:
+            connection.execute(
+                text(f"SELECT 1 FROM {catalog}.information_schema.tables LIMIT 1")
+            ).mappings().all()
+            relations = (
+                connection.execute(
+                    text(
+                        f"""
+                        SELECT
+                            TABLE_NAME AS table_name,
+                            TABLE_TYPE AS table_type,
+                            TABLE_COMMENT AS table_comment
+                        FROM {catalog}.information_schema.TABLES
+                        WHERE TABLE_SCHEMA = :schema
+                        ORDER BY TABLE_NAME
+                        """
+                    ),
+                    {"schema": database_name},
+                )
+                .mappings()
+                .all()
+            )
+            columns = (
+                connection.execute(
+                    text(
+                        f"""
+                        SELECT
+                            TABLE_NAME AS table_name,
+                            COLUMN_NAME AS column_name,
+                            DATA_TYPE AS data_type,
+                            COLUMN_TYPE AS column_type,
+                            IS_NULLABLE AS is_nullable,
+                            ORDINAL_POSITION AS ordinal_position,
+                            COLUMN_COMMENT AS column_comment
+                        FROM {catalog}.information_schema.COLUMNS
+                        WHERE TABLE_SCHEMA = :schema
+                        ORDER BY TABLE_NAME, ORDINAL_POSITION
+                        """
+                    ),
+                    {"schema": database_name},
+                )
+                .mappings()
+                .all()
+            )
+        except Exception:
+            return None
+
+        columns_by_relation: dict[str, list[dict[str, object]]] = {}
+        for column in columns:
+            relation_name = str(column["table_name"])
+            columns_by_relation.setdefault(relation_name, []).append(
+                {
+                    "name": str(column["column_name"]),
+                    "data_type": str(column.get("column_type") or column["data_type"]),
+                    "nullable": str(column["is_nullable"]).upper() in {"YES", "TRUE"},
+                    "ordinal_position": int(column["ordinal_position"]),
+                    "description": self._normalize_comment(column["column_comment"]),
+                }
+            )
+        tables: list[dict[str, object]] = []
+        views: list[dict[str, object]] = []
+        for relation in relations:
+            relation_name = str(relation["table_name"])
+            payload: dict[str, object] = {
+                "name": relation_name,
+                "kind": "view" if "VIEW" in str(relation["table_type"]).upper() else "table",
+                "description": self._normalize_comment(relation["table_comment"]),
+                "columns": columns_by_relation.get(relation_name, []),
+            }
+            if payload["kind"] == "view":
+                views.append(payload)
+            else:
+                tables.append(payload)
+        return {"name": database_name, "tables": tables, "views": views}
 
     def _catalog_table_columns(
         self,

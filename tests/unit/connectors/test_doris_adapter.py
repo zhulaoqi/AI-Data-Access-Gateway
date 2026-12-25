@@ -35,6 +35,8 @@ class FakeResult:
 class FakeConnection:
     def __init__(self) -> None:
         self.statements: list[tuple[str, dict[str, object] | None]] = []
+        self.external_catalogs = False
+        self.external_information_schema = True
 
     def __enter__(self) -> "FakeConnection":
         return self
@@ -50,7 +52,69 @@ class FakeConnection:
         sql = str(statement)
         self.statements.append((sql, parameters))
         if sql.strip().upper() == "SHOW CATALOGS":
+            if self.external_catalogs:
+                return FakeResult(
+                    [
+                        {"Catalog": "default_catalog"},
+                        {"Catalog": "hive_cat"},
+                        {"Catalog": "other_cat"},
+                    ]
+                )
             return FakeResult([{"Catalog": "default_catalog"}])
+        if self.external_catalogs and "information_schema" in sql and "`hive_cat`" in sql:
+            if not self.external_information_schema:
+                raise RuntimeError("external information_schema unsupported")
+            if "COLUMNS" in sql.upper():
+                return FakeResult(
+                    [
+                        {
+                            "TABLE_NAME": "facts",
+                            "table_name": "facts",
+                            "TABLE_TYPE": "BASE TABLE",
+                            "COLUMN_NAME": "id",
+                            "column_name": "id",
+                            "COLUMN_TYPE": "bigint",
+                            "DATA_TYPE": "bigint",
+                            "data_type": "bigint",
+                            "IS_NULLABLE": "NO",
+                            "is_nullable": "NO",
+                            "ORDINAL_POSITION": 1,
+                            "ordinal_position": 1,
+                            "COLUMN_COMMENT": "pk",
+                            "column_comment": "pk",
+                            "TABLE_COMMENT": "external facts",
+                            "table_comment": "external facts",
+                        }
+                    ]
+                )
+            return FakeResult(
+                [
+                    {
+                        "TABLE_NAME": "facts",
+                        "table_name": "facts",
+                        "TABLE_TYPE": "BASE TABLE",
+                        "table_type": "BASE TABLE",
+                        "TABLE_COMMENT": "external facts",
+                        "table_comment": "external facts",
+                    }
+                ]
+            )
+        if self.external_catalogs and "information_schema" in sql and "`other_cat`" in sql:
+            if not self.external_information_schema:
+                raise RuntimeError("external information_schema unsupported")
+            return FakeResult([])
+        if sql.upper().startswith("SHOW DATABASES FROM"):
+            return FakeResult([{"Database": "dw"}])
+        if sql.upper().startswith("SHOW FULL TABLES FROM") or sql.upper().startswith(
+            "SHOW TABLES FROM"
+        ):
+            return FakeResult([{"Tables_in_dw": "facts", "Table_type": "BASE TABLE"}])
+        if sql.upper().startswith("SHOW TABLE STATUS FROM"):
+            return FakeResult([{"Name": "facts", "Comment": "external facts"}])
+        if sql.upper().startswith("DESC "):
+            return FakeResult(
+                [{"Field": "id", "Type": "bigint", "Null": "NO", "Comment": "pk"}]
+            )
         if "information_schema.SCHEMATA" in sql:
             return FakeResult(
                 [
@@ -271,7 +335,7 @@ def test_doris_scan_metadata_passes_mysql_wire_timeouts(monkeypatch: MonkeyPatch
     DorisConnector().scan_metadata({"host": "db.internal", "database": "warehouse"})
 
     assert captured_kwargs == [
-        {"connect_args": {"connect_timeout": 8, "read_timeout": 31, "write_timeout": 32}}
+        {"connect_args": {"connect_timeout": 8, "read_timeout": 240, "write_timeout": 32}}
     ]
 
 
@@ -290,6 +354,90 @@ def test_doris_scan_metadata_blocks_dangerous_network_hosts(
 
     with pytest.raises(ConnectorOperationError, match="datasource_network_blocked"):
         DorisConnector().scan_metadata({"host": "169.254.169.254"})
+
+
+def test_doris_scan_metadata_scans_only_pinned_external_catalog_databases(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = FakeConnection()
+    connection.external_catalogs = True
+
+    def fake_create_engine(url: object, **kwargs: object) -> FakeEngine:
+        return FakeEngine(connection)
+
+    monkeypatch.setattr(adapter, "create_engine", fake_create_engine, raising=False)
+    monkeypatch.setattr(DorisConnector, "_require_dependency", lambda self: None)
+
+    snapshot = DorisConnector().scan_metadata(
+        {"databases": ["analytics", "hive_cat.dw", "other_cat.skip"]}
+    )
+
+    assert [database["name"] for database in snapshot["databases"]] == ["analytics"]
+    assert snapshot["catalogs"] == [
+        {
+            "name": "hive_cat",
+            "databases": [
+                {
+                    "name": "dw",
+                    "tables": [
+                        {
+                            "name": "facts",
+                            "kind": "table",
+                            "description": "external facts",
+                            "columns": [
+                                {
+                                    "name": "id",
+                                    "data_type": "bigint",
+                                    "nullable": False,
+                                    "ordinal_position": 1,
+                                    "description": "pk",
+                                }
+                            ],
+                        }
+                    ],
+                    "views": [],
+                }
+            ],
+        },
+        {
+            "name": "other_cat",
+            "databases": [
+                {
+                    "name": "skip",
+                    "tables": [],
+                    "views": [],
+                }
+            ],
+        },
+    ]
+    joined = "\n".join(sql for sql, _parameters in connection.statements)
+    assert "`hive_cat`.information_schema.COLUMNS" in joined
+    assert "SHOW DATABASES FROM" not in joined
+    assert "DESC " not in joined
+    assert not any(
+        "information_schema.COLUMNS" in sql and "LIMIT" in sql.upper()
+        for sql, _parameters in connection.statements
+    )
+
+
+def test_doris_scan_metadata_falls_back_to_desc_when_external_information_schema_fails(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = FakeConnection()
+    connection.external_catalogs = True
+    connection.external_information_schema = False
+
+    def fake_create_engine(url: object, **kwargs: object) -> FakeEngine:
+        return FakeEngine(connection)
+
+    monkeypatch.setattr(adapter, "create_engine", fake_create_engine, raising=False)
+    monkeypatch.setattr(DorisConnector, "_require_dependency", lambda self: None)
+
+    snapshot = DorisConnector().scan_metadata({"databases": ["hive_cat.dw"]})
+
+    assert snapshot["databases"] == []
+    assert snapshot["catalogs"][0]["databases"][0]["tables"][0]["name"] == "facts"
+    assert any(sql.startswith("DESC ") for sql, _parameters in connection.statements)
 
 
 def test_doris_scan_metadata_rejects_database_discovery_over_limit(
