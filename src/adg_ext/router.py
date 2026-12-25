@@ -59,6 +59,11 @@ class SyncBody(BaseModel):
     spec: dict[str, Any]
 
 
+class CatalogBody(BaseModel):
+    databases: list[dict[str, Any]] = []
+    catalogs: list[dict[str, Any]] = []
+
+
 admin_router = APIRouter(
     prefix="/admin/ext", tags=["ext"], dependencies=[Depends(require_ext_admin)]
 )
@@ -185,8 +190,6 @@ def put_object(
     except ExtSyncError as error:
         session.rollback()
         raise _fail(error) from error
-    if object_type == "datasource_account":
-        _jobs(request).kick(name)
     if service.changed:
         _defer_warm(request, object_type, external_id, [])
     return {"externalId": external_id}
@@ -275,7 +278,26 @@ def _ensure_catalog_scan(request: Request, name: str) -> None:
 
     job = _jobs(request).get(name)
     if job is None or (str(job.get("status") or "") == "failed" and not bool(job.get("pending"))):
-        _jobs(request).kick(name)
+        # 同哈希重放时目录还没就绪：等管理服务交目录，或由随后的 rescan 补扫。
+        return
+
+
+@admin_router.put("/sync/datasource_account/{name}/catalog")
+def put_datasource_catalog(
+    name: str,
+    body: CatalogBody,
+    request: Request,
+    session: Annotated[Session, Depends(get_session)],
+) -> dict[str, object]:
+    """Accept a catalog snapshot from the management service and write it in the background."""
+
+    try:
+        SyncService(session).require_synced_datasource(name)
+        session.rollback()
+    except ExtSyncError as error:
+        session.rollback()
+        raise _fail(error) from error
+    return _jobs(request).accept(name, {"databases": body.databases, "catalogs": body.catalogs})
 
 
 @admin_router.get("/sync/{object_type}")

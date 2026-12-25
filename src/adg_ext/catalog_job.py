@@ -1,9 +1,10 @@
 """Background catalog scans.
 
 The remote database is read with no control-plane connection checked out. Each database is then
-committed on its own. ``PUT .../datasource_account`` writes the connection and returns; the
-management service reads ``GET .../rescan`` until the catalog is ready. Accounts that share the
-same live catalog scan once, and every waiter receives that snapshot.
+committed on its own. ``PUT .../datasource_account`` writes the connection and returns. The
+management service can hand over a catalog it already scanned; otherwise a background scan fills
+the directory. ``GET .../rescan`` reports whether that catalog is ready. Accounts that share the
+same live catalog receive one snapshot.
 """
 
 from __future__ import annotations
@@ -114,6 +115,42 @@ class CatalogJobs:
                 target=self._run,
                 args=(fingerprint, generation),
                 name=f"catalog-scan-{fingerprint[:12]}",
+                daemon=True,
+            ).start()
+            return _view(job)
+
+    def accept(self, name: str, snapshot: dict[str, Any]) -> dict[str, object]:
+        """Apply a catalog the management service already scanned. Do not read StarRocks again."""
+
+        fitted = fit_snapshot(snapshot, name)
+        fingerprint = self._fingerprint_of(name)
+        with self._lock:
+            self._expire(fingerprint)
+            self._names[name] = fingerprint
+            job = self._jobs.get(fingerprint)
+            generation = 1 if job is None else job.generation + 1
+            members = {name} if job is None else set(job.members) | {name}
+            job = _Job(
+                generation=generation,
+                status="queued",
+                pending=False,
+                database=None,
+                databases_done=0,
+                databases_total=0,
+                resources=0,
+                fields=0,
+                error=None,
+                updated_at=time.time(),
+                members=members,
+                snapshot=fitted,
+                applied=set(),
+            )
+            self._jobs[fingerprint] = job
+            self._running.add(fingerprint)
+            threading.Thread(
+                target=self._run,
+                args=(fingerprint, generation),
+                name=f"catalog-apply-{fingerprint[:12]}",
                 daemon=True,
             ).start()
             return _view(job)

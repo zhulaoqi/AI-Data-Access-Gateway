@@ -130,6 +130,8 @@ def test_rescan_picks_up_tables_the_first_scan_did_not_see(client: tuple[TestCli
         f"/admin/ext/sync/datasource_account/{DS}", json={"hash": HASH, "spec": SPEC}, headers=ADMIN
     )
     assert put.status_code == 200, put.text
+    started = http.post(f"/admin/ext/sync/datasource_account/{DS}/rescan", headers=ADMIN)
+    assert started.status_code == 200, started.text
     _wait_scan(http)
     assert _paths(factory) == set()
 
@@ -177,6 +179,8 @@ def test_put_returns_before_the_catalog_scan_finishes(client: tuple[TestClient, 
     assert put.status_code == 200, put.text
     assert elapsed < 0.3
     assert _paths(factory) == set()
+    started_scan = http.post(f"/admin/ext/sync/datasource_account/{DS}/rescan", headers=ADMIN)
+    assert started_scan.status_code == 200, started_scan.text
     _wait_scan(http)
     assert any(p.endswith("orders") for p in _paths(factory))
 
@@ -195,7 +199,76 @@ def test_accounts_on_the_same_catalog_share_one_scan(client: tuple[TestClient, A
     )
     assert first.status_code == 200, first.text
     assert second.status_code == 200, second.text
+    started = http.post(f"/admin/ext/sync/datasource_account/{DS}/rescan", headers=ADMIN)
+    assert started.status_code == 200, started.text
     _wait_scan(http, DS)
     _wait_scan(http, second_name)
     assert SCAN_CALLS == 1
     assert any(p.endswith("orders") for p in _paths(factory))
+
+
+def test_handed_catalog_is_applied_without_scanning_the_source(
+    client: tuple[TestClient, Any],
+) -> None:
+    http, factory = client
+    put = http.put(
+        f"/admin/ext/sync/datasource_account/{DS}", json={"hash": HASH, "spec": SPEC}, headers=ADMIN
+    )
+    assert put.status_code == 200, put.text
+    handed = http.put(
+        f"/admin/ext/sync/datasource_account/{DS}/catalog",
+        json={
+            "databases": [
+                {
+                    "name": "app",
+                    "tables": [
+                        {
+                            "name": "orders",
+                            "kind": "table",
+                            "columns": [
+                                {
+                                    "name": "id",
+                                    "data_type": "BIGINT",
+                                    "nullable": False,
+                                    "ordinal_position": 1,
+                                }
+                            ],
+                        }
+                    ],
+                    "views": [],
+                }
+            ],
+            "catalogs": [
+                {
+                    "name": "hive_cat",
+                    "databases": [
+                        {
+                            "name": "dw",
+                            "tables": [
+                                {
+                                    "name": "facts",
+                                    "kind": "table",
+                                    "columns": [
+                                        {
+                                            "name": "id",
+                                            "data_type": "BIGINT",
+                                            "nullable": False,
+                                            "ordinal_position": 1,
+                                        }
+                                    ],
+                                }
+                            ],
+                            "views": [],
+                        }
+                    ],
+                }
+            ],
+        },
+        headers=ADMIN,
+    )
+    assert handed.status_code == 200, handed.text
+    _wait_scan(http)
+    paths = _paths(factory)
+    assert any(p.endswith("orders") for p in paths)
+    assert any("hive_cat" in p and p.endswith("facts") for p in paths)
+    assert SCAN_CALLS == 0
