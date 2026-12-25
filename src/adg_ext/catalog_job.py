@@ -24,7 +24,8 @@ from adg.app.log_config import kv
 from adg.connectors.errors import ConnectorDependencyError, ConnectorOperationError
 from adg.connectors.registry import ConnectorRegistry
 from adg.control_plane.services.metadata_scan_service import CatalogGone, persist_snapshot
-from adg.runtime_cache import refresh_catalog
+from adg.runtime_cache import refresh_catalog, refresh_subject_policies
+from adg_ext.context import refresh_role
 from adg_ext.models import ExtSyncObject
 from adg_ext.sync import (
     ExtSyncError,
@@ -329,7 +330,12 @@ class CatalogJobs:
                 logger.info(kv(event="catalog_scan_skipped", datasource=name, reason="deleted"))
                 continue
             with self._factory() as session:
+                role_ids = SyncService(session, self._registry).rebind_synced_roles()
+                session.commit()
                 refresh_catalog(session, datasource_id)
+                for role_id in role_ids:
+                    refresh_subject_policies(session, "role", role_id)
+                    refresh_role(session, role_id)
             last_counts = {
                 "resources": int(counts["resources"]),
                 "fields": int(counts["fields"]),

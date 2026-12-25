@@ -399,6 +399,7 @@ class SyncService:
         self.prepared_snapshot = None
         if snapshot is not None:
             MetadataScanService(self._s).replace_snapshot(datasource=datasource, snapshot=snapshot)
+            self.rebind_synced_roles()
         return datasource.id
 
     def _sync_datasource_capacity(self, datasource_id: str, raw: Any) -> None:
@@ -496,6 +497,7 @@ class SyncService:
                 **{k: v for k, v in counts.items() if isinstance(v, int)},
             )
         )
+        self.rebind_synced_roles()
         return counts
 
     def _datasource_for(self, existing: ExtSyncObject | None) -> Datasource | None:
@@ -635,6 +637,57 @@ class SyncService:
             raise ExtSyncError(409, f"table {key} not found in {datasource_name}")
         return matches[0]
 
+    def rebind_synced_roles(self) -> Sequence[str]:
+        """Point synced grants at the resources currently stored for those table paths.
+
+        A catalog rewrite keeps a resource id when the path is unchanged. A table that
+        disappeared and came back is inserted with a new id. Role PUT is a no-op when
+        the hash is unchanged, so those grants would otherwise stay on the deleted id.
+        Missing tables stay unbound so the catalog write can still finish.
+        """
+
+        rebound = []
+        roles = [
+            row
+            for row in self._s.execute(
+                select(ExtSyncObject).where(ExtSyncObject.object_type == "role")
+            ).scalars()
+        ]
+        for row in roles:
+            if not row.external_id:
+                continue
+            try:
+                spec = json.loads(row.spec_json or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(spec, dict):
+                continue
+            role = self._s.get(Role, row.external_id)
+            if role is None:
+                continue
+            self._bind_role_tables(role, spec, missing_ok=True)
+            rebound.append(role.id)
+        filters = list(
+            self._s.execute(
+                select(ExtSyncObject).where(ExtSyncObject.object_type == "row_filter")
+            ).scalars()
+        )
+        for row in filters:
+            try:
+                spec = json.loads(row.spec_json or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(spec, dict):
+                continue
+            try:
+                role_id = self._external_id("role", str(spec.get("role", "")), "role")
+            except ExtSyncError:
+                continue
+            self._write_row_filters(role_id, spec, missing_ok=True)
+        if rebound:
+            logger.info(kv(event="role_tables_rebound", roles=len(rebound)))
+        return rebound
+
     def _put_role(self, name: str, spec: dict[str, Any], existing: ExtSyncObject | None) -> str:
         role = self._s.execute(select(Role).where(Role.name == name)).scalar_one_or_none()
         if role is None:
@@ -643,6 +696,10 @@ class SyncService:
             self._s.add(role)
             self._s.flush()
         role.status = "active"
+        self._bind_role_tables(role, spec, missing_ok=False)
+        return role.id
+
+    def _bind_role_tables(self, role: Role, spec: dict[str, Any], *, missing_ok: bool) -> None:
         self._clear_role(role.id)
         operations = dict(spec.get("operations") or {})
         if spec.get("disclosure") and "disclosure" not in operations:
@@ -655,12 +712,17 @@ class SyncService:
         self._s.add(spec_row)
         tables = list(spec.get("tables") or [])
         indexes: dict[str, dict[str, Resource | None]] = {}
-        resolved: list[tuple[dict[str, Any], Resource]] = []
+        resolved = []
         for table in tables:
             datasource_name = str(table["datasource"])
             index = indexes.get(datasource_name)
             if index is None:
-                index = self._resource_index(datasource_name)
+                try:
+                    index = self._resource_index(datasource_name)
+                except ExtSyncError:
+                    if missing_ok:
+                        continue
+                    raise
                 indexes[datasource_name] = index
             from adg_ext.identity import resource_path, stored_catalog
 
@@ -671,6 +733,16 @@ class SyncService:
             )
             resource = index.get(key)
             if resource is None:
+                if missing_ok:
+                    logger.warning(
+                        kv(
+                            event="role_table_unbound",
+                            role=role.name,
+                            table=key,
+                            datasource=datasource_name,
+                        )
+                    )
+                    continue
                 raise ExtSyncError(409, f"table {key} not found in {datasource_name}")
             resolved.append((table, resource))
         field_names = self._field_names([resource.id for _, resource in resolved])
@@ -699,8 +771,12 @@ class SyncService:
             known = field_names.get(resource.id, set())
             for column, method in mask.items():
                 if method not in _MASK_STRATEGIES:
+                    if missing_ok:
+                        continue
                     raise ExtSyncError(422, f"unsupported mask method {method}")
                 if column not in known:
+                    if missing_ok:
+                        continue
                     raise ExtSyncError(409, f"column {column} not found in {resource.path}")
                 strategy, config = _MASK_STRATEGIES[method]
                 self._s.add(
@@ -714,7 +790,6 @@ class SyncService:
                     )
                 )
         self._s.flush()
-        return role.id
 
     def _clear_role(self, role_id: str) -> None:
         self._s.execute(delete(ExtRoleSpec).where(ExtRoleSpec.role_id == role_id))
@@ -746,6 +821,10 @@ class SyncService:
     ) -> str:
         role_name = str(spec.get("role", ""))
         role_id = self._external_id("role", role_name, "role")
+        self._write_row_filters(role_id, spec, missing_ok=False)
+        return existing.external_id if existing and existing.external_id else name
+
+    def _write_row_filters(self, role_id: str, spec: dict[str, Any], *, missing_ok: bool) -> None:
         params = [
             ParamSpec(
                 str(p["name"]),
@@ -763,7 +842,20 @@ class SyncService:
             database = str(f["database"])
             if catalog:
                 database = f"{catalog}.{database}"
-            resource = self._resource_for(str(f["datasource"]), database, str(f["table"]))
+            try:
+                resource = self._resource_for(str(f["datasource"]), database, str(f["table"]))
+            except ExtSyncError:
+                if missing_ok:
+                    logger.warning(
+                        kv(
+                            event="row_filter_unbound",
+                            role=role_id,
+                            table=f"{database}.{f.get('table')}",
+                            datasource=str(f.get("datasource") or ""),
+                        )
+                    )
+                    continue
+                raise
             datasource = self._s.get(Datasource, resource.datasource_id)
             dialect = dialect_for(datasource.type if datasource else "")
             try:
@@ -792,7 +884,6 @@ class SyncService:
                 )
             )
         self._s.flush()
-        return existing.external_id if existing and existing.external_id else name
 
     def _delete_row_filter(self, name: str, existing: ExtSyncObject) -> None:
         try:

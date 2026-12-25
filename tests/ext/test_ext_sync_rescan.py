@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from adg.app.auth_rate_limit import reset_auth_rate_limiter
 from adg.app.main import create_app
@@ -16,10 +16,12 @@ from adg.app.settings import get_settings
 from adg.connectors.registry import get_connector_registry
 from adg.control_plane.db import create_engine_from_url, create_session_factory
 from adg.control_plane.models import Base
-from adg.control_plane.models.resource import Resource
+from adg.control_plane.models.governance import ResourcePolicy
+from adg.control_plane.models.resource import Resource, ResourceField
 from adg.control_plane.services.api_key_service import create_api_key
 from adg_ext import pipeline, revocation
 from adg_ext.config import get_ext_settings
+from adg_ext.models import ExtRoleTable, ExtRowFilterPolicy
 
 ADMIN = {"X-ADG-API-Key": "adg_admin_rescan_key"}
 DS = "gw:ds:a1"
@@ -32,6 +34,34 @@ SPEC = {
     "databases": ["app"],
 }
 HASH = hashlib.sha256(b"spec-v1").hexdigest()
+ROLE = "gw:role:p1:v1"
+ROLE_SPEC = {
+    "tables": [
+        {
+            "datasource": DS,
+            "database": "app",
+            "table": "orders",
+            "allow": ["id"],
+            "deny": [],
+            "mask": {},
+        }
+    ]
+}
+ROLE_HASH = hashlib.sha256(b"role-v1").hexdigest()
+FILTER = "gw:rf:p1:v1"
+FILTER_SPEC = {
+    "role": ROLE,
+    "params": [],
+    "filters": [
+        {
+            "datasource": DS,
+            "database": "app",
+            "table": "orders",
+            "where": "id > 0",
+        }
+    ],
+}
+FILTER_HASH = hashlib.sha256(b"filter-v1").hexdigest()
 TABLES: list[str] = []
 SCAN_DELAY = 0.0
 SCAN_CALLS = 0
@@ -272,3 +302,147 @@ def test_handed_catalog_is_applied_without_scanning_the_source(
     assert any(p.endswith("orders") for p in paths)
     assert any("hive_cat" in p and p.endswith("facts") for p in paths)
     assert SCAN_CALLS == 0
+
+
+def _put(http: TestClient, kind: str, name: str, spec: dict[str, Any], digest: str) -> None:
+    put = http.put(
+        f"/admin/ext/sync/{kind}/{name}", json={"hash": digest, "spec": spec}, headers=ADMIN
+    )
+    assert put.status_code == 200, put.text
+
+
+def _table(factory: Any, path: str = "app.orders") -> Resource:
+    with factory() as session:
+        row = session.execute(
+            select(Resource).where(Resource.path == path, Resource.kind == "relational_table")
+        ).scalar_one()
+        assert isinstance(row, Resource)
+        return row
+
+
+def _drop_table(factory: Any, path: str = "app.orders") -> str:
+    """Remove the scanned table so the next catalog write inserts a new resource id."""
+
+    with factory() as session:
+        row = session.execute(
+            select(Resource).where(Resource.path == path, Resource.kind == "relational_table")
+        ).scalar_one()
+        old_id = str(row.id)
+        session.execute(delete(ResourceField).where(ResourceField.resource_id == old_id))
+        session.delete(row)
+        session.commit()
+        return old_id
+
+
+def _role_bindings(factory: Any) -> tuple[list[str], list[str], list[str]]:
+    with factory() as session:
+        tables = [row.resource_id for row in session.execute(select(ExtRoleTable)).scalars()]
+        policies = [
+            row.resource_id
+            for row in session.execute(
+                select(ResourcePolicy).where(ResourcePolicy.subject_type == "role")
+            ).scalars()
+            if row.resource_id
+        ]
+        filters = [row.resource_id for row in session.execute(select(ExtRowFilterPolicy)).scalars()]
+        return tables, policies, filters
+
+
+def test_rescan_rebinds_role_tables_when_the_resource_id_changes(
+    client: tuple[TestClient, Any],
+) -> None:
+    http, factory = client
+    TABLES.append("orders")
+    _put(http, "datasource_account", DS, SPEC, HASH)
+    started = http.post(f"/admin/ext/sync/datasource_account/{DS}/rescan", headers=ADMIN)
+    assert started.status_code == 200, started.text
+    _wait_scan(http)
+    _put(http, "role", ROLE, ROLE_SPEC, ROLE_HASH)
+    _put(http, "row_filter", FILTER, FILTER_SPEC, FILTER_HASH)
+
+    old_id = _table(factory).id
+    tables, policies, filters = _role_bindings(factory)
+    assert tables == [old_id]
+    assert policies == [old_id]
+    assert filters == [old_id]
+
+    dropped = _drop_table(factory)
+    assert dropped == old_id
+    started = http.post(f"/admin/ext/sync/datasource_account/{DS}/rescan", headers=ADMIN)
+    assert started.status_code == 200, started.text
+    _wait_scan(http)
+
+    new_id = _table(factory).id
+    assert new_id != old_id
+    tables, policies, filters = _role_bindings(factory)
+    assert tables == [new_id]
+    assert policies == [new_id]
+    assert filters == [new_id]
+
+    # Same role hash is a no-op for PUT; the catalog rewrite must already have rebound it.
+    replay = http.put(
+        f"/admin/ext/sync/role/{ROLE}",
+        json={"hash": ROLE_HASH, "spec": ROLE_SPEC},
+        headers=ADMIN,
+    )
+    assert replay.status_code == 200, replay.text
+    tables, policies, filters = _role_bindings(factory)
+    assert tables == [new_id]
+    assert policies == [new_id]
+    assert filters == [new_id]
+
+
+def test_restart_rebinds_role_tables_left_on_deleted_resources(
+    client: tuple[TestClient, Any],
+) -> None:
+    http, factory = client
+    TABLES.append("orders")
+    _put(http, "datasource_account", DS, SPEC, HASH)
+    started = http.post(f"/admin/ext/sync/datasource_account/{DS}/rescan", headers=ADMIN)
+    assert started.status_code == 200, started.text
+    _wait_scan(http)
+    _put(http, "role", ROLE, ROLE_SPEC, ROLE_HASH)
+    _put(http, "row_filter", FILTER, FILTER_SPEC, FILTER_HASH)
+
+    current = _table(factory)
+    old_id = current.id
+    datasource_id = current.datasource_id
+    parent_id = current.parent_id
+    _drop_table(factory)
+    with factory() as session:
+        replacement = Resource(
+            datasource_id=datasource_id,
+            parent_id=parent_id,
+            kind="relational_table",
+            name="orders",
+            path="app.orders",
+            display_name="orders",
+            query_language="sql",
+            status="active",
+            metadata_json="{}",
+        )
+        session.add(replacement)
+        session.flush()
+        session.add(
+            ResourceField(
+                datasource_id=datasource_id,
+                resource_id=replacement.id,
+                name="id",
+                data_type="BIGINT",
+                nullable=False,
+                ordinal_position=1,
+            )
+        )
+        session.commit()
+        new_id = replacement.id
+    assert new_id != old_id
+    tables, policies, filters = _role_bindings(factory)
+    assert tables == [old_id]
+    assert policies == [old_id]
+    assert filters == [old_id]
+
+    TestClient(create_app(session_factory=factory))
+    tables, policies, filters = _role_bindings(factory)
+    assert tables == [new_id]
+    assert policies == [new_id]
+    assert filters == [new_id]

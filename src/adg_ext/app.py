@@ -24,6 +24,7 @@ from adg_ext.mysql_scoped import ScopedMySqlConnector
 from adg_ext.pipeline import get_admission, start_capacity_log
 from adg_ext.postgres_scoped import ScopedPostgresConnector
 from adg_ext.router import admin_router, audit_router, delegated_router
+from adg_ext.sync import SyncService
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +86,12 @@ def install(app: FastAPI, session_factory: sessionmaker[Session]) -> None:
     registry.register("clickhouse", ClickHouseConnector)
     registry.register("mysql", ScopedMySqlConnector)
     registry.register("postgres", ScopedPostgresConnector)
+    try:
+        with session_factory() as session:
+            SyncService(session, registry).rebind_synced_roles()
+            session.commit()
+    except Exception:
+        logger.warning(kv(event="role_tables_rebind_failed"), exc_info=True)
     app.state.catalog_jobs = CatalogJobs(session_factory, registry)
     app.include_router(admin_router)
     app.include_router(audit_router)
