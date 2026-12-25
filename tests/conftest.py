@@ -27,3 +27,19 @@ def session_factory(sqlite_engine: Engine) -> sessionmaker[Session]:
 def db_session(session_factory: sessionmaker[Session]) -> Generator[Session, None, None]:
     with session_factory() as session:
         yield session
+
+
+@pytest.fixture(autouse=True)
+def _clear_query_process_caches() -> Generator[None, None, None]:
+    from adg.runtime_cache import drop_policy_models
+    from adg_ext import context as ctxmod
+
+    ctxmod._ROLE_LOCAL.clear()
+    ctxmod._PARSED_ROLE.clear()
+    ctxmod.drop_grant_rows()
+    drop_policy_models()
+    yield
+    ctxmod._ROLE_LOCAL.clear()
+    ctxmod._PARSED_ROLE.clear()
+    ctxmod.drop_grant_rows()
+    drop_policy_models()

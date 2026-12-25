@@ -173,10 +173,20 @@ class RuntimePolicyService:
             resources=resources,
             policies=policies,
         )
+        by_resource_id: dict[str, list[ResourcePolicy]] = {}
+        unbound: list[ResourcePolicy] = []
+        for policy in policies:
+            if policy.resource_id:
+                by_resource_id.setdefault(policy.resource_id, []).append(policy)
+            else:
+                unbound.append(policy)
         decisions: dict[str, PolicyDecision] = {}
         for resource in resources:
+            candidates = list(unbound)
+            for node in resource_chains[resource.id]:
+                candidates.extend(by_resource_id.get(node.id, []))
             matching = self._matching_resource_policies(
-                policies=policies,
+                policies=candidates,
                 identity=identity,
                 resource=resource,
                 resource_chain=resource_chains[resource.id],

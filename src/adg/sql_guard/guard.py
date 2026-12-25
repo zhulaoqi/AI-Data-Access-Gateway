@@ -204,7 +204,11 @@ class SqlGuard:
                 rejection_reasons=["multiple_statements"],
             )
 
-        statement = statements[0]
+        return self.check_statement(statements[0])
+
+    def check_statement(self, statement: exp.Expression) -> SqlGuardResult:
+        """Validate one already-parsed statement without parsing the SQL again."""
+
         statement_type = statement.key.upper()
         cte_rejection = self._cte_rejection(statement)
         if cte_rejection is not None:

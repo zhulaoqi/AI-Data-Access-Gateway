@@ -35,12 +35,13 @@ from adg_ext.analyze import FilterDef, TableView, referenced_databases, rewrite
 from adg_ext.caller import stamp as stamp_caller
 from adg_ext.config import get_ext_settings
 from adg_ext.credential_usage import note_api_key
-from adg_ext.fingerprint import sql_fingerprint
+from adg_ext.fingerprint import sql_fingerprint, sql_fingerprint_tree
 from adg_ext.identity import stored_catalog
 from adg_ext.killer import kill_query
 from adg_ext.metrics import get_query_metrics, reset_query_metrics
 from adg_ext.models import ExtDatasourceCapacity
 from adg_ext.redis_share import get_share
+from adg_ext.stage_clock import StageClock
 
 if TYPE_CHECKING:
     from adg.gateway_runtime.tools import GatewayRuntimeService
@@ -389,13 +390,16 @@ def run(
     request_id: str | None = None,
     audit_extra: dict[str, Any] | None = None,
     disclosure_headers: dict[str, str | None] | None = None,
+    stage_clock: StageClock | None = None,
 ) -> dict[str, Any] | None:
     """Run the extended flow; ``None`` means "not managed by the extension, use upstream"."""
 
     session = svc._session
+    clock = stage_clock or StageClock()
     ctx = ctxmod.load(session, user_id=identity.user_id, role_ids=identity.roles)
     if not ctx.managed:
         return None
+    clock.mark("reload_scope")
     started_wall = time.monotonic()
     note_api_key(session, api_key_id)
     settings = get_settings()
@@ -403,6 +407,7 @@ def run(
     dialect_name: str | None = None
 
     def reject(kind: str, reason: str, hint: dict[str, object] | None = None) -> dict[str, Any]:
+        audit_meta["stage_ms"] = clock.snapshot()
         _note_hit_databases(audit_meta, query, dialect_name)
         get_query_metrics().rejected(reason)
         _log_rejected(identity.user_id, api_key_id, datasource_id, kind, reason, audit_meta)
@@ -434,12 +439,22 @@ def run(
     _note_hit_databases(audit_meta, query, dialect_name)
     # PA-8: a literal-free structural hash of the statement; the only SQL-derived value that leaves
     # the executor for risk inspection (see ``adg_ext.fingerprint``).
-    fingerprint = sql_fingerprint(query, dialect)
+    parsed = None
+    try:
+        parsed = guard._statements(query, dialect)
+    except Exception:
+        parsed = None
+    if parsed and len(parsed) == 1:
+        fingerprint = sql_fingerprint_tree(parsed[0], dialect)
+    else:
+        fingerprint = sql_fingerprint(query, dialect)
     if fingerprint:
         audit_meta["sql_fingerprint"] = fingerprint
+    clock.mark("parse")
 
     declared = svc.load_declared(resource_ids)
     denial = svc.declared_denial(identity, declared, datasource_id=datasource_id)
+    clock.mark("policy")
     if denial is not None:
         return reject("permission_rejected", denial)
 
@@ -454,6 +469,7 @@ def run(
         time_columns=time_columns,
         reject_wildcards=reject_wildcards,
     )
+    clock.mark("guard")
     if not verdict.allowed:
         # The wildcard hint lists the columns the caller may use, never anything else.
         probe_views, _ = build_views(svc, ctx, declared)
@@ -543,6 +559,7 @@ def run(
         projection_rejection = None
     if projection_rejection is not None:
         return reject("permission_rejected", projection_rejection)
+    clock.mark("rewrite")
 
     _note_hit_databases(audit_meta, outcome.sql or query, dialect_name)
     return _execute(
@@ -562,6 +579,7 @@ def run(
         request_id=request_id,
         audit_extra=audit_meta,
         started_wall=started_wall,
+        stage_clock=clock,
     )
 
 
@@ -583,6 +601,7 @@ def _execute(
     request_id: str | None,
     audit_extra: dict[str, Any],
     started_wall: float,
+    stage_clock: StageClock,
 ) -> dict[str, Any]:
     session = svc._session
     datasource_id = datasource.id
@@ -691,6 +710,7 @@ def _execute(
             final = ""
             return {"status": "rejected", "reason": "audit_unavailable"}
 
+        stage_clock.mark("admit")
         outcome, engine_ms = _run_connector(
             svc,
             datasource,
@@ -701,12 +721,18 @@ def _execute(
             ticket,
             connection_budget,
         )
+        stage_clock.mark("engine")
         metadata: dict[str, Any] = dict(json_loads(event.metadata_json))
 
         if isinstance(outcome, str):  # an error type
             duration_ms = max(engine_ms, _elapsed_ms(started_wall))
             get_query_metrics().observe_duration(duration_ms / 1000, datasource_id)
-            metadata.update(phase="completed", duration_ms=duration_ms, engine_ms=engine_ms)
+            metadata.update(
+                phase="completed",
+                duration_ms=duration_ms,
+                engine_ms=engine_ms,
+                stage_ms=stage_clock.snapshot(),
+            )
             final = _OUTCOME_OF_ERROR.get(outcome, "failed")
             event.decision = "error"
             event.reason = outcome
@@ -756,6 +782,7 @@ def _execute(
             and len(rows) >= effective_limit
         )
         duration_ms = max(engine_ms, _elapsed_ms(started_wall))
+        stage_clock.mark("result")
         get_query_metrics().observe_duration(duration_ms / 1000, datasource_id)
         metadata.update(
             phase="completed",
@@ -764,6 +791,7 @@ def _execute(
             rows=len(rows),
             truncated=truncated,
             masked_columns=masked_columns,
+            stage_ms=stage_clock.snapshot(),
         )
         event.metadata_json = _dumps(metadata)
         _persist(session)
@@ -783,6 +811,7 @@ def _execute(
                 queue_wait_ms=int(ticket.waited_seconds * 1000),
                 request_id=request_id,
                 fingerprint=audit_extra.get("sql_fingerprint"),
+                **{f"stage_{name}_ms": value for name, value in stage_clock.snapshot().items()},
             )
         )
         return {

@@ -15,15 +15,17 @@ from sqlalchemy.orm import Session
 from adg.app.settings import get_settings
 from adg.control_plane.models.datasource import Datasource
 from adg.control_plane.models.directory import User
-from adg.control_plane.models.resource import Resource
 from adg.gateway_runtime.tools import GatewayRuntimeService
 from adg.policy.runtime import load_runtime_identity_for_user
+from adg.runtime_cache import load_table_index, match_table_paths
 from adg_ext import context as ctxmod
 from adg_ext import enforce, pipeline
 from adg_ext.analyze import qualify_session_database
 from adg_ext.guard import dialect_for
 from adg_ext.identity import path_visible_in_session
 from adg_ext.models import ExtSyncObject
+from adg_ext.query_tables import sql_table_paths, workset_resource_ids
+from adg_ext.stage_clock import StageClock
 from adg_ext.sync import PREFIX
 
 _CHANNEL = re.compile(r"[a-z][a-z0-9_.-]{0,31}")
@@ -74,31 +76,41 @@ def run_delegated(session: Session, entry_key_id: str, body: dict[str, Any]) -> 
     refusal = enforce.delegated_check(session, grant_id, str(body.get("clientIp") or ""))
     if refusal is not None:
         raise DelegatedError(403, str(refusal["reason"]))
+    clock = StageClock()
     user = _grant_user(session, grant_id)
     identity = load_runtime_identity_for_user(session, user_id=user.id)
     ctx = ctxmod.load(session, user_id=user.id, role_ids=identity.roles)
     if not ctx.scopes:
         raise DelegatedError(403, "grant_has_no_scope")
+    clock.mark("load_scope")
 
     raw_database = str(body.get("database") or "").strip()
-    resources = [
-        r
-        for r in session.execute(
-            select(Resource).where(Resource.id.in_(list(ctx.scopes)), Resource.status == "active")
-        ).scalars()
-        if path_visible_in_session(r.path, raw_database)
+    grant_rows = [
+        row
+        for row in ctxmod.grant_table_rows(session, ctx.scopes)
+        if path_visible_in_session(row["path"], raw_database)
     ]
-    datasource_ids = sorted({r.datasource_id for r in resources})
+    datasource_ids = sorted({row["datasource_id"] for row in grant_rows})
     if not datasource_ids:
         raise DelegatedError(404, "database_not_found")
     if len(datasource_ids) > 1:
         raise DelegatedError(409, "datasource_ambiguous")
     datasource_id = datasource_ids[0]
+    clock.mark("grant_tables")
     # The selected database is the default schema for names the client left unqualified. Qualify
     # before the guard so authorization and the statement sent to the datasource use the same names.
     datasource = session.get(Datasource, datasource_id)
+    dialect = dialect_for(datasource.type) if datasource is not None else None
     if datasource is not None:
-        sql = qualify_session_database(sql, raw_database, dialect_for(datasource.type))
+        sql = qualify_session_database(sql, raw_database, dialect)
+    allowed_ids = {row["id"] for row in grant_rows}
+    paths = sql_table_paths(sql, dialect)
+    if paths is None:
+        work_ids = [row["id"] for row in grant_rows]
+    else:
+        matched = match_table_paths(load_table_index(session, datasource_id), paths)
+        work_ids = workset_resource_ids(matched, allowed_ids)
+    clock.mark("workset")
 
     svc = GatewayRuntimeService(session)
     result = pipeline.run(
@@ -106,7 +118,7 @@ def run_delegated(session: Session, entry_key_id: str, body: dict[str, Any]) -> 
         identity=identity,
         api_key_id=entry_key_id,
         datasource_id=datasource_id,
-        resource_ids=[r.id for r in resources],
+        resource_ids=work_ids,
         query=sql,
         limit=_delegated_limit(body),
         event_type="query_execution",
@@ -118,6 +130,7 @@ def run_delegated(session: Session, entry_key_id: str, body: dict[str, Any]) -> 
             "grant_id": grant_id,
             **({"database": raw_database} if raw_database else {}),
         },
+        stage_clock=clock,
     )
     if result is None:
         raise DelegatedError(403, "grant_has_no_scope")

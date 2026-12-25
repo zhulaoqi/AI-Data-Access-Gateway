@@ -250,6 +250,12 @@ def _policy_model(row: dict[str, Any]) -> ResourcePolicy:
     )
 
 
+def drop_policy_models() -> None:
+    """Kept for callers that refresh policies; models are rebuilt from the hot copy."""
+
+    return None
+
+
 def load_policies(session: Session) -> dict[str, list[ResourcePolicy]]:
     """Active resource policies grouped by action. One read per process lifetime of the caller."""
 
@@ -369,6 +375,7 @@ def refresh_subject_policies(session: Session, subject_type: str, subject_id: st
 
     current = read_cached("policies")
     if not isinstance(current, dict):
+        drop_policy_models()
         return
     rows = session.execute(
         select(ResourcePolicy).where(
@@ -380,6 +387,7 @@ def refresh_subject_policies(session: Session, subject_type: str, subject_id: st
     fresh = [_policy_row(policy) for policy in rows]
     merged = merge_policy_cache(current, subject_type, subject_id, fresh)
     refresh("policies", lambda merged=merged: merged)
+    drop_policy_models()
 
 
 def refresh_policies(session: Session, *, visibility: bool = True) -> None:
@@ -399,6 +407,7 @@ def refresh_policies(session: Session, *, visibility: bool = True) -> None:
         return grouped
 
     refresh("policies", load)
+    drop_policy_models()
     if visibility:
         _refresh_visibility(session)
 
@@ -573,6 +582,9 @@ def refresh_tables(session: Session, datasource_id: str) -> None:
     """Reload one datasource's resource index after a committed catalog change."""
 
     refresh(f"tables:{datasource_id}", lambda: _query_table_index(session, datasource_id))
+    from adg_ext.context import drop_grant_rows
+
+    drop_grant_rows()
 
 
 def ancestor_disabled(row: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> bool:

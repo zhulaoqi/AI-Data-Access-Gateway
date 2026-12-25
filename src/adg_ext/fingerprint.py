@@ -32,7 +32,19 @@ def sql_fingerprint(sql: str, dialect: str | None = None) -> str | None:
 
     try:
         tree = sqlglot.parse_one(sql, read=dialect)
-        normalized = tree.transform(_literals).transform(_collapse_lists)
+    except Exception:
+        return None
+    if not isinstance(tree, exp.Expression):
+        return None
+    return sql_fingerprint_tree(tree, dialect)
+
+
+def sql_fingerprint_tree(tree: exp.Expression, dialect: str | None = None) -> str | None:
+    """Fingerprint an already-parsed statement. The tree is copied before literals are replaced."""
+
+    try:
+        copied = tree.copy()
+        normalized = copied.transform(_literals).transform(_collapse_lists)
         text = normalized.sql(dialect=dialect, normalize=True)
     except Exception:
         return None

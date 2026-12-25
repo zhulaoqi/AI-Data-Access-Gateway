@@ -13,6 +13,11 @@ from adg_ext.guard import Operations
 from adg_ext.models import ExtRoleSpec, ExtRoleTable, ExtRowFilterPolicy, ExtUserAttribute
 from adg_ext.params import ParamSpec
 
+_ROLE_LOCAL: dict[str, dict[str, Any]] = {}
+_PARSED_ROLE: dict[str, dict[str, Any]] = {}
+_GRANT_ROWS: dict[tuple[str, ...], list[dict[str, str]]] = {}
+
+
 DEFAULT_LIMITS = {
     "maxConcurrency": 2,
     "queueSize": 10,
@@ -88,16 +93,54 @@ def _loads(text: str, default: Any) -> Any:
 def _role_bundle(session: Session, role_id: str) -> dict[str, Any]:
     """Tables, row filters and the spec of one role. Cached; refreshed when the role is synced."""
 
+    local = _ROLE_LOCAL.get(role_id)
+    if local is not None:
+        return local
     raw = remember(f"role:{role_id}", lambda: _role_rows(session, role_id))
     if not isinstance(raw, dict):
-        return {"tables": [], "filters": [], "specs": []}
+        raw = {"tables": [], "filters": [], "specs": []}
+    _ROLE_LOCAL[role_id] = raw
     return raw
 
 
 def refresh_role(session: Session, role_id: str) -> None:
     """Reload one role's scope after its sync commit."""
 
+    _ROLE_LOCAL.pop(role_id, None)
+    _PARSED_ROLE.pop(role_id, None)
+    _GRANT_ROWS.clear()
     refresh(f"role:{role_id}", lambda: _role_rows(session, role_id))
+
+
+def drop_grant_rows() -> None:
+    """Forget cached grant table rows after a catalog rewrite."""
+
+    _GRANT_ROWS.clear()
+
+
+def grant_table_rows(session: Session, resource_ids: Iterable[str]) -> list[dict[str, str]]:
+    """``id``, ``path`` and ``datasource_id`` for the grant's current resources."""
+
+    ids = tuple(sorted({str(item) for item in resource_ids if item}))
+    cached = _GRANT_ROWS.get(ids)
+    if cached is not None:
+        return cached
+    if not ids:
+        return []
+    from adg.control_plane.models.resource import Resource
+
+    rows = [
+        {
+            "id": row.id,
+            "path": row.path,
+            "datasource_id": row.datasource_id,
+        }
+        for row in session.execute(
+            select(Resource).where(Resource.id.in_(ids), Resource.status == "active")
+        ).scalars()
+    ]
+    _GRANT_ROWS[ids] = rows
+    return rows
 
 
 def _role_rows(session: Session, role_id: str) -> dict[str, Any]:
@@ -131,27 +174,16 @@ def _role_rows(session: Session, role_id: str) -> dict[str, Any]:
     }
 
 
-def load(session: Session, *, user_id: str | None, role_ids: Iterable[str]) -> ExtContext:
-    roles = list(role_ids)
-    ctx = ExtContext(role_ids=roles)
-    if not roles:
-        return ctx
-    table_rows: list[tuple[str, dict[str, Any]]] = []
-    filter_rows: list[tuple[str, dict[str, Any]]] = []
-    spec_rows: list[dict[str, Any]] = []
-    for role_id in roles:
-        bundle = _role_bundle(session, role_id)
-        for row in bundle.get("tables") or []:
-            if isinstance(row, dict):
-                table_rows.append((role_id, row))
-        for row in bundle.get("filters") or []:
-            if isinstance(row, dict):
-                filter_rows.append((role_id, row))
-        for row in bundle.get("specs") or []:
-            if isinstance(row, dict):
-                spec_rows.append(row)
-    for role_id, row in table_rows:
-        ctx.scopes.setdefault(str(row.get("resource_id")), []).append(
+def _parsed_role(session: Session, role_id: str) -> dict[str, Any]:
+    cached = _PARSED_ROLE.get(role_id)
+    if cached is not None:
+        return cached
+    bundle = _role_bundle(session, role_id)
+    scopes: list[TableScope] = []
+    for row in bundle.get("tables") or []:
+        if not isinstance(row, dict):
+            continue
+        scopes.append(
             TableScope(
                 role_id=role_id,
                 resource_id=str(row.get("resource_id")),
@@ -160,15 +192,40 @@ def load(session: Session, *, user_id: str | None, role_ids: Iterable[str]) -> E
                 mask=dict(_loads(str(row.get("mask_json") or "{}"), {})),
             )
         )
-    for role_id, row in filter_rows:
+    filters: list[tuple[str, RowFilterSpec]] = []
+    for row in bundle.get("filters") or []:
+        if not isinstance(row, dict):
+            continue
         params = tuple(
             ParamSpec(p["name"], p["type"], bool(p.get("required", True)), p.get("maxSize"))
             for p in _loads(str(row.get("params_json") or "[]"), [])
         )
         resource_id = str(row.get("resource_id"))
-        ctx.row_filters.setdefault(resource_id, []).append(
-            RowFilterSpec(role_id, resource_id, str(row.get("where_text") or ""), params)
+        filters.append(
+            (
+                resource_id,
+                RowFilterSpec(role_id, resource_id, str(row.get("where_text") or ""), params),
+            )
         )
+    specs = [row for row in bundle.get("specs") or [] if isinstance(row, dict)]
+    parsed = {"scopes": scopes, "filters": filters, "specs": specs}
+    _PARSED_ROLE[role_id] = parsed
+    return parsed
+
+
+def load(session: Session, *, user_id: str | None, role_ids: Iterable[str]) -> ExtContext:
+    roles = list(role_ids)
+    ctx = ExtContext(role_ids=roles)
+    if not roles:
+        return ctx
+    spec_rows: list[dict[str, Any]] = []
+    for role_id in roles:
+        parsed = _parsed_role(session, role_id)
+        for scope in parsed["scopes"]:
+            ctx.scopes.setdefault(scope.resource_id, []).append(scope)
+        for resource_id, spec in parsed["filters"]:
+            ctx.row_filters.setdefault(resource_id, []).append(spec)
+        spec_rows.extend(parsed["specs"])
     specs = spec_rows
     if specs:
         ctx.has_role_spec = True
