@@ -115,6 +115,8 @@ def test_audit_trail_of_real_queries(gateway: Gateway, mysql_seed: dict[str, str
     done = by_status["completed"]
     assert done["grantId"] == "g1" and done["rowCount"] == 2
     assert done["durationMs"] is not None and done["queueWaitMs"] is not None
+    assert done["engineMs"] is not None
+    assert done["engineMs"] <= done["durationMs"]
     assert done["queryId"] == ok["query_id"] and done["decision"] == "allowed"
     assert by_status["timeout"]["decision"] == "error"
     assert by_status["timeout"]["reason"] == "query_timeout"

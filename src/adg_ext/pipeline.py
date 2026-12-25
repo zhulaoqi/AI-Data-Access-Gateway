@@ -680,6 +680,7 @@ def _execute(
             final = ""
             return {"status": "rejected", "reason": "audit_unavailable"}
 
+        engine_started = time.monotonic()
         outcome = _run_connector(
             svc,
             datasource,
@@ -690,10 +691,11 @@ def _execute(
             ticket,
             connection_budget,
         )
+        engine_ms = int((time.monotonic() - engine_started) * 1000)
         duration_ms = int((time.monotonic() - started_wall) * 1000)
         get_query_metrics().observe_duration(duration_ms / 1000, datasource_id)
         metadata: dict[str, Any] = dict(json_loads(event.metadata_json))
-        metadata.update(phase="completed", duration_ms=duration_ms)
+        metadata.update(phase="completed", duration_ms=duration_ms, engine_ms=engine_ms)
 
         if isinstance(outcome, str):  # an error type
             final = _OUTCOME_OF_ERROR.get(outcome, "failed")
@@ -711,6 +713,7 @@ def _execute(
                     outcome=final,
                     error=outcome,
                     ms=duration_ms,
+                    engine_ms=engine_ms,
                     queue_wait_ms=int(ticket.waited_seconds * 1000),
                     request_id=request_id,
                     fingerprint=audit_extra.get("sql_fingerprint"),
@@ -756,6 +759,7 @@ def _execute(
                 truncated=truncated,
                 masked=len(masked_columns),
                 ms=duration_ms,
+                engine_ms=engine_ms,
                 queue_wait_ms=int(ticket.waited_seconds * 1000),
                 request_id=request_id,
                 fingerprint=audit_extra.get("sql_fingerprint"),

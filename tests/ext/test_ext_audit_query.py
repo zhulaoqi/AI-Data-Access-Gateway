@@ -151,6 +151,7 @@ def run_env(url: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[Env]:
                 "rewritten_sql": REWRITTEN,
                 "queue_wait_ms": 12,
                 "duration_ms": 35,
+                "engine_ms": 28,
                 "rows": 2,
                 "accessed_fields": ["id", "phone"],
             },
@@ -314,6 +315,7 @@ def test_list_defaults_to_24_hours_newest_first_and_never_carries_sql(env: Env) 
         "queueWaitMs": 12,
         "rowCount": 2,
         "durationMs": 35,
+        "engineMs": 28,
     }
     assert done["createdAt"].endswith("Z")
     denied = next(i for i in items if i["id"] == env.ids["denied"])

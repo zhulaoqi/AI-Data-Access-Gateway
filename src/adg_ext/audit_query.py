@@ -419,6 +419,7 @@ def serialize(
         "queueWaitMs": _int_or_none(meta.get("queue_wait_ms")),
         "rowCount": _int_or_none(meta.get("rows")),
         "durationMs": _int_or_none(meta.get("duration_ms")),
+        "engineMs": _int_or_none(meta.get("engine_ms")),
     }
     if include_sql:
         item["sqlText"] = event.sql_text
