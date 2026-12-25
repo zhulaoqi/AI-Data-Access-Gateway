@@ -49,7 +49,9 @@ class DorisConnector(RelationalConnector):
                     self._scan_database(connection, scanned_database_name)
                     for scanned_database_name in database_names
                 ]
-                catalogs = self._scan_pinned_external_catalogs(connection, external_targets)
+                catalogs = self._scan_pinned_external_catalogs(
+                    connection, external_targets, connection_config
+                )
         except ConnectorDependencyError:
             raise
         except ConnectorOperationError:
@@ -66,8 +68,7 @@ class DorisConnector(RelationalConnector):
         """Return MySQL wire-protocol timeout options for Doris scan connections."""
 
         settings = get_settings()
-        # 大库的 information_schema 经常超过普通查询的 120 秒。扫描连接单独放宽，
-        # 仍短于管理服务等待这次同步的时间，避免查询挂死后占住整次同步。
+        # 大库的 information_schema 经常超过普通查询的 120 秒。扫描在后台进行，连接单独放宽。
         scan_read_timeout = max(settings.runtime_datasource_read_timeout_seconds, 240)
         return {
             "connect_timeout": settings.runtime_datasource_connect_timeout_seconds,
@@ -76,7 +77,10 @@ class DorisConnector(RelationalConnector):
         }
 
     def _scan_pinned_external_catalogs(
-        self, connection: Any, targets: list[str]
+        self,
+        connection: Any,
+        targets: list[str],
+        connection_config: dict[str, object],
     ) -> list[dict[str, object]]:
         """Scan only the external ``catalog.db`` entries from the issued scan list."""
 
@@ -92,18 +96,48 @@ class DorisConnector(RelationalConnector):
         for catalog_name, database_names in grouped.items():
             scanned = []
             failures = 0
+            # JDBC / Hive 等外部 catalog 的 information_schema 经常空结果或卡住。先用短超时探测，
+            # 不可用就整库走 SHOW / DESC，避免先空等扫描连接的 240 秒再逐表 DESC。
+            use_information_schema = self._external_information_schema_ready(
+                connection_config, catalog_name
+            )
             for database_name in database_names:
                 if failures >= 2:
                     break
                 try:
                     scanned.append(
-                        self._scan_catalog_database(connection, catalog_name, database_name)
+                        self._scan_catalog_database(
+                            connection,
+                            catalog_name,
+                            database_name,
+                            use_information_schema=use_information_schema,
+                        )
                     )
                     failures = 0
                 except Exception:
                     failures += 1
             catalogs.append({"name": catalog_name, "databases": scanned})
         return catalogs
+
+    def _external_information_schema_ready(
+        self, connection_config: dict[str, object], catalog_name: str
+    ) -> bool:
+        """Return whether this catalog answers information_schema quickly."""
+
+        catalog = self._quote_ident(catalog_name)
+        probe_args = dict(self._doris_one_shot_connect_args())
+        probe_args["read_timeout"] = 15
+        engine = create_engine(self._build_url(connection_config), connect_args=probe_args)
+        try:
+            with engine.connect() as probe:
+                probe.execute(
+                    text(f"SELECT 1 FROM {catalog}.information_schema.tables LIMIT 1")
+                ).mappings().all()
+            return True
+        except Exception:
+            return False
+        finally:
+            engine.dispose()
 
     def _list_database_names(self, connection: Any) -> list[str]:
         """Discover user-accessible Doris databases from information_schema."""
@@ -126,15 +160,27 @@ class DorisConnector(RelationalConnector):
         return [str(row["schema_name"]) for row in rows if str(row["schema_name"]).strip()]
 
     def _scan_catalog_database(
-        self, connection: Any, catalog_name: str, database_name: str
+        self,
+        connection: Any,
+        catalog_name: str,
+        database_name: str,
+        *,
+        use_information_schema: bool = True,
     ) -> dict[str, object]:
         """Read tables and columns from an external catalog with SHOW / DESC."""
 
-        batched = self._scan_catalog_database_information_schema(
-            connection, catalog_name, database_name
-        )
-        if batched is not None:
-            return batched
+        if use_information_schema:
+            batched = self._scan_catalog_database_information_schema(
+                connection, catalog_name, database_name
+            )
+            if batched is not None and self._catalog_snapshot_has_relations(batched):
+                return batched
+            # information_schema 对 JDBC catalog 经常成功但返回空表。空库用 SHOW TABLES 核对，
+            # 真有表就改走逐表 DESC，避免把整库扫成空目录。
+            if batched is not None and not self._catalog_database_has_tables(
+                connection, catalog_name, database_name
+            ):
+                return batched
 
         qualified = f"{self._quote_ident(catalog_name)}.{self._quote_ident(database_name)}"
         try:
@@ -174,6 +220,21 @@ class DorisConnector(RelationalConnector):
             "views": views,
         }
 
+    def _catalog_snapshot_has_relations(self, snapshot: dict[str, object]) -> bool:
+        tables = snapshot.get("tables") or []
+        views = snapshot.get("views") or []
+        return bool(tables) or bool(views)
+
+    def _catalog_database_has_tables(
+        self, connection: Any, catalog_name: str, database_name: str
+    ) -> bool:
+        qualified = f"{self._quote_ident(catalog_name)}.{self._quote_ident(database_name)}"
+        try:
+            rows = connection.execute(text(f"SHOW TABLES FROM {qualified}")).mappings().all()
+        except Exception:
+            return True
+        return any(self._first_value(row) for row in rows)
+
     def _scan_catalog_database_information_schema(
         self, connection: Any, catalog_name: str, database_name: str
     ) -> dict[str, object] | None:
@@ -181,9 +242,6 @@ class DorisConnector(RelationalConnector):
 
         catalog = self._quote_ident(catalog_name)
         try:
-            connection.execute(
-                text(f"SELECT 1 FROM {catalog}.information_schema.tables LIMIT 1")
-            ).mappings().all()
             relations = (
                 connection.execute(
                     text(

@@ -2,7 +2,8 @@
 
 Contract: ``sql-gateway/api/executor-admin.md``. Every object is addressed by a ``gw:``-prefixed
 name; PUT/DELETE are idempotent and the hash it was synced at is kept so the management service
-can reconcile. Object types map to ADG as: datasource_account -> Datasource (+ metadata scan),
+can reconcile. Object types map to ADG as: datasource_account -> Datasource
+(connection only; the catalog scan runs in the background),
 role -> Role + resource policies + masking policies + ``ext_role_*`` rows, row_filter ->
 ``ext_row_filter_policies``, user -> User + user role + ``ext_user_attributes``, credential ->
 ApiKey (``runtime`` scope, externally supplied SHA-256 hash), catalog_note -> ``ext_catalog_notes``
@@ -396,9 +397,7 @@ class SyncService:
         self._sync_datasource_capacity(datasource.id, spec.get("capacity"))
         snapshot = self.prepared_snapshot
         self.prepared_snapshot = None
-        if snapshot is None:
-            self._scan(datasource, name)
-        else:
+        if snapshot is not None:
             MetadataScanService(self._s).replace_snapshot(datasource=datasource, snapshot=snapshot)
         return datasource.id
 
@@ -629,9 +628,7 @@ class SyncService:
             if r.path == key
             or (
                 r.path.endswith(f".{key}")
-                and not (
-                    r.path.count(".") >= 2 and r.path.split(".")[0].lower() in catalog_names
-                )
+                and not (r.path.count(".") >= 2 and r.path.split(".")[0].lower() in catalog_names)
             )
         ]
         if len(matches) != 1:

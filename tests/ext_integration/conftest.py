@@ -114,11 +114,37 @@ class Gateway:
 
     def sync(self, kind: str, name: str, spec: dict[str, Any], hash_: str | None = None) -> Any:
         digest = hash_ or hash_api_key(json.dumps(spec, sort_keys=True))
-        return self.client.put(
+        response = self.client.put(
             f"/admin/ext/sync/{kind}/{name}",
             json={"hash": digest, "spec": spec},
             headers={"X-ADG-API-Key": self.admin},
         )
+        if kind == "datasource_account" and response.status_code == 200:
+            self._wait_catalog(name)
+        return response
+
+    def _wait_catalog(self, name: str) -> None:
+        deadline = time.monotonic() + 60
+        headers = {"X-ADG-API-Key": self.admin}
+        while time.monotonic() < deadline:
+            polled = self.client.get(
+                f"/admin/ext/sync/datasource_account/{name}/rescan", headers=headers
+            )
+            if polled.status_code == 404:
+                started = self.client.post(
+                    f"/admin/ext/sync/datasource_account/{name}/rescan", headers=headers
+                )
+                assert started.status_code == 200, started.text
+                time.sleep(0.05)
+                continue
+            assert polled.status_code == 200, polled.text
+            body = polled.json()
+            if body.get("status") in {"completed", "ok"} and not body.get("pending"):
+                return
+            if body.get("status") == "failed" and not body.get("pending"):
+                raise AssertionError(body)
+            time.sleep(0.05)
+        raise AssertionError(f"catalog scan did not finish for {name}")
 
     def delete(self, kind: str, name: str) -> Any:
         return self.client.delete(

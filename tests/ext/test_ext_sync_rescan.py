@@ -33,10 +33,16 @@ SPEC = {
 }
 HASH = hashlib.sha256(b"spec-v1").hexdigest()
 TABLES: list[str] = []
+SCAN_DELAY = 0.0
+SCAN_CALLS = 0
 
 
 class FakeMySql:
     def scan_metadata(self, config: dict[str, object]) -> dict[str, Any]:
+        global SCAN_CALLS
+        SCAN_CALLS += 1
+        if SCAN_DELAY:
+            time.sleep(SCAN_DELAY)
         return {
             "databases": [
                 {
@@ -82,6 +88,9 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Te
     app = create_app(session_factory=factory)
     registry.register("mysql", FakeMySql)  # type: ignore[arg-type]
     TABLES.clear()
+    global SCAN_DELAY, SCAN_CALLS
+    SCAN_DELAY = 0.0
+    SCAN_CALLS = 0
     yield TestClient(app), factory
     registry._connectors.clear()
     registry._connectors.update(saved)
@@ -97,12 +106,31 @@ def _paths(factory: Any) -> set[str]:
         return {r.path for r in s.execute(select(Resource)).scalars() if r.kind != "database"}
 
 
+def _wait_scan(http: TestClient, name: str = DS) -> dict[str, Any]:
+    deadline = time.monotonic() + 5
+    status: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        polled = http.get(f"/admin/ext/sync/datasource_account/{name}/rescan", headers=ADMIN)
+        if polled.status_code == 404:
+            time.sleep(0.02)
+            continue
+        assert polled.status_code == 200, polled.text
+        status = polled.json()
+        if status["status"] == "completed" and not status.get("pending"):
+            return status
+        if status["status"] == "failed" and not status.get("pending"):
+            raise AssertionError(status)
+        time.sleep(0.02)
+    raise AssertionError(status)
+
+
 def test_rescan_picks_up_tables_the_first_scan_did_not_see(client: tuple[TestClient, Any]) -> None:
     http, factory = client
     put = http.put(
         f"/admin/ext/sync/datasource_account/{DS}", json={"hash": HASH, "spec": SPEC}, headers=ADMIN
     )
     assert put.status_code == 200, put.text
+    _wait_scan(http)
     assert _paths(factory) == set()
 
     TABLES.append("admin_logs")
@@ -110,6 +138,7 @@ def test_rescan_picks_up_tables_the_first_scan_did_not_see(client: tuple[TestCli
     http.put(
         f"/admin/ext/sync/datasource_account/{DS}", json={"hash": HASH, "spec": SPEC}, headers=ADMIN
     )
+    _wait_scan(http)
     assert _paths(factory) == set()
 
     r = http.post(f"/admin/ext/sync/datasource_account/{DS}/rescan", headers=ADMIN)
@@ -133,3 +162,40 @@ def test_rescan_of_an_unknown_datasource_is_404_and_admin_only(
     assert http.post(f"/admin/ext/sync/datasource_account/{DS}/rescan").status_code == 401
     r = http.post(f"/admin/ext/sync/datasource_account/{DS}/rescan", headers=ADMIN)
     assert r.status_code == 404
+
+
+def test_put_returns_before_the_catalog_scan_finishes(client: tuple[TestClient, Any]) -> None:
+    http, factory = client
+    global SCAN_DELAY
+    SCAN_DELAY = 0.4
+    TABLES.append("orders")
+    started = time.monotonic()
+    put = http.put(
+        f"/admin/ext/sync/datasource_account/{DS}", json={"hash": HASH, "spec": SPEC}, headers=ADMIN
+    )
+    elapsed = time.monotonic() - started
+    assert put.status_code == 200, put.text
+    assert elapsed < 0.3
+    assert _paths(factory) == set()
+    _wait_scan(http)
+    assert any(p.endswith("orders") for p in _paths(factory))
+
+
+def test_accounts_on_the_same_catalog_share_one_scan(client: tuple[TestClient, Any]) -> None:
+    http, factory = client
+    TABLES.append("orders")
+    first = http.put(
+        f"/admin/ext/sync/datasource_account/{DS}", json={"hash": HASH, "spec": SPEC}, headers=ADMIN
+    )
+    second_name = "gw:ds:a2"
+    second = http.put(
+        f"/admin/ext/sync/datasource_account/{second_name}",
+        json={"hash": HASH, "spec": SPEC},
+        headers=ADMIN,
+    )
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    _wait_scan(http, DS)
+    _wait_scan(http, second_name)
+    assert SCAN_CALLS == 1
+    assert any(p.endswith("orders") for p in _paths(factory))

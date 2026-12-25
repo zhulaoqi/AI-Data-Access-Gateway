@@ -51,6 +51,10 @@ class FakeConnection:
     ) -> FakeResult:
         sql = str(statement)
         self.statements.append((sql, parameters))
+        if sql.strip().upper().startswith("SELECT 1 FROM") and "information_schema" in sql:
+            if self.external_catalogs and not self.external_information_schema:
+                raise RuntimeError("external information_schema unsupported")
+            return FakeResult([{"1": 1}])
         if sql.strip().upper() == "SHOW CATALOGS":
             if self.external_catalogs:
                 return FakeResult(
@@ -108,13 +112,13 @@ class FakeConnection:
         if sql.upper().startswith("SHOW FULL TABLES FROM") or sql.upper().startswith(
             "SHOW TABLES FROM"
         ):
+            if "`other_cat`" in sql or ".`skip`" in sql:
+                return FakeResult([])
             return FakeResult([{"Tables_in_dw": "facts", "Table_type": "BASE TABLE"}])
         if sql.upper().startswith("SHOW TABLE STATUS FROM"):
             return FakeResult([{"Name": "facts", "Comment": "external facts"}])
         if sql.upper().startswith("DESC "):
-            return FakeResult(
-                [{"Field": "id", "Type": "bigint", "Null": "NO", "Comment": "pk"}]
-            )
+            return FakeResult([{"Field": "id", "Type": "bigint", "Null": "NO", "Comment": "pk"}])
         if "information_schema.SCHEMATA" in sql:
             return FakeResult(
                 [
@@ -200,6 +204,9 @@ class FakeEngine:
 
     def connect(self) -> FakeConnection:
         return self.connection
+
+    def dispose(self) -> None:
+        return None
 
 
 def test_doris_scan_metadata_uses_raw_information_schema(monkeypatch: MonkeyPatch) -> None:
@@ -436,6 +443,39 @@ def test_doris_scan_metadata_falls_back_to_desc_when_external_information_schema
     snapshot = DorisConnector().scan_metadata({"databases": ["hive_cat.dw"]})
 
     assert snapshot["databases"] == []
+    assert snapshot["catalogs"][0]["databases"][0]["tables"][0]["name"] == "facts"
+    assert any(sql.startswith("DESC ") for sql, _parameters in connection.statements)
+
+
+def test_doris_scan_metadata_falls_back_when_external_information_schema_is_empty(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    connection = FakeConnection()
+    connection.external_catalogs = True
+
+    original = connection.execute
+
+    def execute(statement: object, parameters: dict[str, object] | None = None):
+        sql = str(statement)
+        if (
+            "`hive_cat`" in sql
+            and "information_schema" in sql
+            and "SELECT 1 FROM" not in sql.upper()
+        ):
+            connection.statements.append((sql, parameters))
+            return FakeResult([])
+        return original(statement, parameters)
+
+    connection.execute = execute  # type: ignore[method-assign]
+
+    def fake_create_engine(url: object, **kwargs: object) -> FakeEngine:
+        return FakeEngine(connection)
+
+    monkeypatch.setattr(adapter, "create_engine", fake_create_engine, raising=False)
+    monkeypatch.setattr(DorisConnector, "_require_dependency", lambda self: None)
+
+    snapshot = DorisConnector().scan_metadata({"databases": ["hive_cat.dw"]})
+
     assert snapshot["catalogs"][0]["databases"][0]["tables"][0]["name"] == "facts"
     assert any(sql.startswith("DESC ") for sql, _parameters in connection.statements)
 
