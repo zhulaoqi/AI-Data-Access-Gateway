@@ -732,6 +732,8 @@ def _execute(
                 "query_id": query_id,
                 "status": "error",
                 "warnings": verdict.result.warnings,
+                "duration_ms": duration_ms,
+                "engine_ms": engine_ms,
                 "error": {
                     "type": outcome,
                     "message": _ERROR_MESSAGES.get(outcome, "Query failed."),
@@ -792,6 +794,8 @@ def _execute(
             "warnings": verdict.result.warnings,
             "truncated": truncated,
             "max_rows": effective_limit,
+            "duration_ms": duration_ms,
+            "engine_ms": engine_ms,
         }
     finally:
         ticket.release()

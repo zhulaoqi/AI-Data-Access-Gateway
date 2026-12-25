@@ -3,6 +3,7 @@
 import logging
 import threading
 from typing import Annotated, Any
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel
@@ -314,6 +315,24 @@ def refresh_blocklist(force: Annotated[bool, Query()] = False) -> dict[str, obje
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="blocklist_disabled")
     updated = cache.refresh(force=force)
     return {"updated": updated, "version": cache.version, "entries": cache.size()}
+
+
+@admin_router.post("/query")
+def admin_query(
+    body: dict[str, Any],
+    key: Annotated[AuthenticatedApiKey, Depends(require_ext_admin)],
+    session: Annotated[Session, Depends(get_session)],
+) -> dict[str, Any]:
+    """Run one grant-scoped query for the management console. Same pipeline as JDBC delegated."""
+
+    payload = dict(body)
+    payload.setdefault("channel", "admin")
+    if not str(payload.get("requestId") or "").strip():
+        payload["requestId"] = "admin-" + uuid4().hex
+    try:
+        return run_delegated(session, key.id, payload)
+    except DelegatedError as error:
+        raise HTTPException(status_code=error.status, detail=error.reason) from error
 
 
 @delegated_router.post("/query")
